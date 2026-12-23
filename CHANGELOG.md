@@ -8,6 +8,11 @@
   macOS builds also run it in the background once a day;
   `RBW_DISABLE_AUTOUPDATER=1` turns that off.
 
+### Fixed
+
+* An agent left running by an older version was kept when the version numbers
+  added up to the same sum, as in 1.16.1 and 1.17.0. It is now replaced.
+
 ## [1.16.0] - 2026-12-12
 
 First release of the D3anDark/rbw fork.
