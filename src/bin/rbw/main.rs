@@ -250,6 +250,9 @@ enum Opt {
     #[command(name = "stop-agent", about = "Terminate the background agent")]
     StopAgent,
 
+    #[command(about = "Install the latest rbw release")]
+    Update,
+
     #[command(
         name = "gen-completions",
         about = "Generate completion script for the given shell"
@@ -283,6 +286,7 @@ impl Opt {
             Self::Lock => "lock".to_string(),
             Self::Purge => "purge".to_string(),
             Self::StopAgent => "stop-agent".to_string(),
+            Self::Update => "update".to_string(),
             Self::GenCompletions { .. } => "gen-completions".to_string(),
         }
     }
@@ -369,6 +373,10 @@ fn main() {
         }
     })
     .init();
+
+    if !matches!(opt, Opt::Update) {
+        commands::update::run_in_background();
+    }
 
     let subcommand_name = opt.subcommand_name();
     let res = match opt {
@@ -499,6 +507,7 @@ fn main() {
         Opt::Lock => commands::lock(),
         Opt::Purge => commands::purge(),
         Opt::StopAgent => commands::stop_agent(),
+        Opt::Update => commands::update::run(),
         Opt::GenCompletions { shell } => {
             match shell {
                 CompletionShell::Bash => {

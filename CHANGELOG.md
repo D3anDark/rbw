@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+* `rbw update` installs the latest release. The static Linux archive and the
+  macOS builds also run it in the background once a day;
+  `RBW_DISABLE_AUTOUPDATER=1` turns that off.
+
 ## [1.16.0] - 2026-12-12
 
 First release of the D3anDark/rbw fork.

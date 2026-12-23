@@ -33,9 +33,27 @@ rbw config set pinentry pinentry-mac
 
 The system keyring is not supported on macOS.
 
-**Upgrading:** a new `rbw` replaces an agent left running by an older
+## Updates
+
+The static Linux archive and the macOS builds update themselves. Once a day,
+a command run in a terminal starts `rbw update` in the background, which
+replaces `rbw` and `rbw-agent` with the latest release after checking the
+download against its `SHA256SUMS`. The checksums come from the same GitHub
+release, so they catch a broken download, not a compromised release.
+
+* `rbw update` updates now. Use `sudo rbw update` when the binaries are in a
+  directory you cannot write to, such as `/usr/local/bin`.
+* `export RBW_DISABLE_AUTOUPDATER=1` turns the daily update off.
+* `update.log`, next to the agent's logs in `~/.local/share/rbw` (macOS:
+  `~/Library/Application Support/rbw`), has the result of the last one.
+
+The Debian, Fedora and Arch packages and source builds do not update
+themselves: install the new version the same way as the first one.
+
+A new `rbw` replaces an agent left running by an older
 version on its next command, then unlocks again (from the keyring with
-`lock_timeout = 0`, otherwise with the master password).
+`lock_timeout = 0`, otherwise with the master password). Restart an open `rbw
+tui` or `rbw mcp` after an update.
 
 ## Shell completion
 
