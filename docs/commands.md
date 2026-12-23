@@ -15,6 +15,7 @@
 | `rbw login`, `rbw unlock`, `rbw unlocked`, `rbw sync` | Log in, unlock, check whether unlocked, sync now. |
 | `rbw lock`, `rbw purge`, `rbw stop-agent` | Lock, log out and delete the local copy, stop the agent. |
 | `rbw config show\|set\|unset` | Read or change the [configuration](configuration.md). |
+| `rbw update` | Install the latest release, see [updates](installation.md#updates). |
 | `rbw gen-completions <shell>` | Print a completion script for bash, zsh, fish, nushell, elvish, PowerShell or Fig. |
 
 `rbw help <command>` describes every option.

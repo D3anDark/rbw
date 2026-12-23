@@ -59,6 +59,10 @@ pub fn agent_stderr_file() -> std::path::PathBuf {
     data_dir().join("agent.err")
 }
 
+pub fn update_log_file() -> std::path::PathBuf {
+    data_dir().join("update.log")
+}
+
 pub fn device_id_file() -> std::path::PathBuf {
     data_dir().join("device_id")
 }

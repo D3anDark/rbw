@@ -15,6 +15,8 @@ jobs:
       - run: apk add --no-cache musl-dev gcc make perl
       - run: cargo test --locked
       - run: cargo build --release --locked
+        env:
+          RBW_UPDATE_TARGET: linux_x86_64_static
       - name: collect
         run: |
           set -eu
@@ -22,6 +24,7 @@ jobs:
           mkdir -p "$d/completion"
           cp target/release/rbw target/release/rbw-agent README.md LICENSE "$d/"
           strip "$d/rbw" "$d/rbw-agent"
+          "$d/rbw" update | grep 'is up to date'
           for shell in bash zsh fish; do
             "$d/rbw" gen-completions "$shell" > "$d/completion/$shell"
           done
@@ -82,8 +85,9 @@ jobs:
           EOF
           version=$base
           [ "$date" = release ] || version=$base+git$date.$sha
-          cargo build --release --locked --target aarch64-apple-darwin
-          cargo build --release --locked --target x86_64-apple-darwin
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            RBW_UPDATE_TARGET=$target cargo build --release --locked --target "$target"
+          done
           mkdir -p completion
           for shell in bash zsh fish; do
             target/aarch64-apple-darwin/release/rbw gen-completions "$shell" > "completion/$shell"
@@ -103,6 +107,7 @@ jobs:
             # the Intel build runs under Rosetta, when the runner has it
             case $bin in *x86_64*) arch -x86_64 /usr/bin/true 2>/dev/null || { echo "no Rosetta, $bin not run"; continue; } ;; esac
             "$bin/rbw" --version
+            "$bin/rbw" update | grep 'is up to date'
             "$bin/rbw" config set email ci@example.com
             "$bin/rbw" config show | grep -q ci@example.com
           done
