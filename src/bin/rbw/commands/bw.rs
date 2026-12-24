@@ -1,989 +1,1364 @@
-// The official Bitwarden CLI's command syntax (`bw get password github`,
-// `bw list items --search x`, `bw status`, ...) on top of rbw's agent, so
-// scripts written for `bw` keep working. Runs as `rbw bw ...`, or as `bw`
-// when the rbw binary is called through a link of that name. Output follows
-// bw: JSON in bw's item format, no trailing newline unless stdout is a
-// terminal, "Not found." and exit code 1 on errors. BW_SESSION and --session
-// are accepted and ignored: the agent holds the keys.
+// The official Bitwarden CLI, as far as programs that call `bw` can tell:
+// the same commands, output, errors and exit codes. It has its own login and
+// session key (BW_SESSION), as they do, and does not use rbw's agent.
+// Checked against bw 2026.11.2.
 
-use std::io::{IsTerminal as _, Write as _};
+use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 
 use anyhow::Context as _;
+use serde_json::{json, Value};
 
-use super::{
-    decrypt_all, decrypt_cipher, decrypt_full_cipher, generate_totp, load_db,
-    matches_url, DecryptedCipher, DecryptedData,
-};
+use args::{Line, Parsed};
+use store::{Body, Login, Store};
+use vault::{Filter, Vault};
 
-const USAGE: &str = "Usage: bw <command> [options]
+mod admin;
+mod args;
+mod export;
+mod import;
+mod send;
+mod serve;
+mod store;
+mod vault;
 
-rbw's bw compatibility. Commands:
-  login [email]            log in and unlock
-  logout                   log out and remove the local vault
-  lock                     lock the vault
-  unlock [--raw]           unlock the vault (rbw asks through pinentry)
-  sync [--last]            sync the vault
-  status                   login and lock status as JSON
-  list items [--search <term>] [--url <url>] [--folderid <id|null|notnull>]
-  list folders [--search <term>]
-  get password|username|totp|notes|uri|item|folder <id or search term>
-  generate [-u] [-l] [-n] [-s] [--length <n>]
-  generate -p [--words <n>] [--separator <s>] [--capitalize] [--includeNumber]
-  delete item <id> [--permanent]
-  config server [url]
+const BW_VERSION: &str = "2026.11.2";
 
-Global options: --raw, --pretty, --quiet; --session and --nointeraction are
-accepted and ignored.";
-
-// what `bw unlock --raw` prints: scripts store it in BW_SESSION, which rbw
-// never reads
-const SESSION: &str = "rbw-agent-holds-the-keys";
-
-struct Opts {
-    args: Vec<String>,
-    flags: Vec<String>,
-    values: Vec<(String, String)>,
-    pretty: bool,
-    quiet: bool,
-}
-
-impl Opts {
-    fn parse(argv: &[String]) -> anyhow::Result<Self> {
-        const WITH_VALUE: &[&str] = &[
-            "--session",
-            "--search",
-            "--url",
-            "--folderid",
-            "--collectionid",
-            "--organizationid",
-            "--length",
-            "--words",
-            "--separator",
-            "--passwordenv",
-            "--passwordfile",
-            "--method",
-            "--code",
-            "--apikey",
-            "--sso",
-        ];
-        let mut opts = Self {
-            args: vec![],
-            flags: vec![],
-            values: vec![],
-            pretty: false,
-            quiet: false,
-        };
-        let mut it = argv.iter();
-        while let Some(arg) = it.next() {
-            if let Some((name, value)) =
-                arg.split_once('=').filter(|_| arg.starts_with("--"))
-            {
-                opts.values.push((name.to_string(), value.to_string()));
-            } else if WITH_VALUE.contains(&arg.as_str()) {
-                let value = it
-                    .next()
-                    .with_context(|| format!("{arg} needs a value"))?;
-                opts.values.push((arg.clone(), value.clone()));
-            } else if arg == "--pretty" {
-                opts.pretty = true;
-            } else if arg == "--quiet" {
-                opts.quiet = true;
-            } else if arg == "--response" {
-                anyhow::bail!("--response is not supported by rbw's bw");
-            } else if arg.starts_with('-') && arg.len() > 1 {
-                // -uln is -u -l -n
-                if arg.starts_with("--") {
-                    opts.flags.push(arg.clone());
-                } else {
-                    opts.flags
-                        .extend(arg[1..].chars().map(|c| format!("-{c}")));
-                }
-            } else {
-                opts.args.push(arg.clone());
-            }
-        }
-        Ok(opts)
-    }
-
-    fn flag(&self, names: &[&str]) -> bool {
-        self.flags.iter().any(|f| names.contains(&f.as_str()))
-    }
-
-    fn value(&self, name: &str) -> Option<&str> {
-        self.values
-            .iter()
-            .rev()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
-    }
-
-    fn arg(&self, i: usize) -> Option<&str> {
-        self.args.get(i).map(String::as_str)
-    }
-}
-
-// errors bw users and scripts already know how to read
 #[derive(Debug)]
-struct BwError(String);
+struct BwError {
+    message: String,
+    data: Option<Value>,
+}
+
+impl BwError {
+    const fn new(message: String) -> Self {
+        Self {
+            message,
+            data: None,
+        }
+    }
+}
 
 impl std::fmt::Display for BwError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for BwError {}
 
+fn fail(message: &str) -> anyhow::Error {
+    BwError::new(message.to_string()).into()
+}
+
 fn not_found() -> anyhow::Error {
-    BwError("Not found.".to_string()).into()
+    fail("Not found.")
+}
+
+fn several_found(ids: Vec<Value>) -> anyhow::Error {
+    let mut message = "More than one result was found. Try getting a \
+                       specific object by `id` instead. The following \
+                       objects were found:"
+        .to_string();
+    for id in &ids {
+        message.push('\n');
+        message.push_str(id.as_str().unwrap_or_default());
+    }
+    BwError {
+        message,
+        data: Some(ids.into()),
+    }
+    .into()
+}
+
+fn unsupported(what: &str) -> anyhow::Error {
+    fail(&format!("`{what}` is not supported by rbw's bw."))
+}
+
+enum Response {
+    Nothing,
+    Text(String),
+    Message {
+        title: String,
+        message: Option<String>,
+        raw: Option<String>,
+    },
+    Json(Value),
+    Template(Value),
+    List(Vec<Value>),
+    File {
+        name: String,
+        content: Vec<u8>,
+    },
+}
+
+fn message(title: &str) -> Response {
+    Response::Message {
+        title: title.to_string(),
+        message: None,
+        raw: None,
+    }
 }
 
 pub fn main(argv: &[String]) -> ! {
-    let res = Opts::parse(argv).and_then(|opts| {
-        let out = run(&opts)?;
-        if !opts.quiet {
-            let mut stdout = std::io::stdout().lock();
-            stdout.write_all(out.as_bytes())?;
-            if std::io::stdout().is_terminal() && !out.is_empty() {
-                stdout.write_all(b"\n")?;
-            }
-            stdout.flush()?;
+    let line = match args::parse(argv) {
+        Ok(Parsed::Run(line)) => line,
+        Ok(Parsed::Help(help)) => {
+            println!("{help}");
+            std::process::exit(0);
         }
-        Ok(())
-    });
-    if let Err(e) = res {
-        let quiet = argv.iter().any(|a| a == "--quiet");
-        if !quiet {
-            match e.downcast_ref::<BwError>() {
-                Some(e) => eprint!("{e}"),
-                None => eprint!("{e:#}"),
-            }
+        Ok(Parsed::Version) => {
+            println!("{BW_VERSION}");
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    let res = run(&line).and_then(|response| print(&line, response));
+    let Err(e) = res else {
+        std::process::exit(0);
+    };
+    if !line.global("quiet") {
+        if line.global("response") {
+            // nothing is left to report a failed write to
+            let _ = write_out(&to_json(&line, &error_json(&e)));
+        } else {
+            eprint!("{e:#}");
             if std::io::stderr().is_terminal() {
                 eprintln!();
             }
         }
-        std::process::exit(1);
     }
-    std::process::exit(0);
+    std::process::exit(i32::from(!line.global("cleanexit")));
 }
 
-fn run(opts: &Opts) -> anyhow::Result<String> {
-    if opts.flag(&["--version", "-v"]) && opts.args.is_empty() {
-        return Ok(env!("CARGO_PKG_VERSION").to_string());
+fn print(line: &Line, response: Response) -> anyhow::Result<()> {
+    if let Response::File { content, .. } = &response {
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(content)?;
+        stdout.flush()?;
     }
-    let Some(command) = opts.arg(0) else {
-        return Ok(USAGE.to_string());
-    };
-    if opts.flag(&["--help", "-h"]) || command == "help" {
-        return Ok(USAGE.to_string());
+    if line.global("quiet") {
+        return Ok(());
     }
-    let what = opts.arg(1);
-    match command {
-        "login" => {
-            if let Some(email) = what {
-                let config = rbw::config::Config::load().unwrap_or_default();
-                if config.email.as_deref() != Some(email) {
-                    super::config_set("email", email)?;
-                }
-            }
-            super::unlock()?;
-            Ok("You are logged in!".to_string())
-        }
-        "logout" => {
-            super::purge()?;
-            Ok("You have logged out.".to_string())
-        }
-        "lock" => {
-            super::lock()?;
-            Ok("Your vault is locked.".to_string())
-        }
-        "unlock" => {
-            if what.is_some()
-                || opts.value("--passwordenv").is_some()
-                || opts.value("--passwordfile").is_some()
-            {
-                eprintln!(
-                    "rbw's bw ignores the given password and asks through pinentry"
-                );
-            }
-            super::unlock()?;
-            Ok(if opts.flag(&["--raw"]) {
-                SESSION.to_string()
-            } else {
-                "Your vault is now unlocked!".to_string()
-            })
-        }
-        "sync" => {
-            if opts.flag(&["--last"]) {
-                return Ok(last_sync().unwrap_or_default());
-            }
-            super::sync()?;
-            Ok("Syncing complete.".to_string())
-        }
-        "status" => status(opts),
-        "list" => list(opts, what),
-        "get" => get(opts, what, opts.arg(2)),
-        "generate" => Ok(generate(opts)?),
-        "delete" => delete(opts, what, opts.arg(2)),
-        "config" => config(what, opts.arg(2)),
-        "create" | "edit" | "restore" | "move" | "share" | "confirm"
-        | "import" | "export" | "encode" | "send" | "receive" | "serve"
-        | "device-approval" => Err(BwError(format!(
-            "`bw {command}` is not supported by rbw's bw compatibility; use \
-             rbw add, rbw edit or rbw generate instead"
-        ))
-        .into()),
-        _ => Err(BwError(format!(
-            "Invalid command: {command}\nSee --help for a list of available \
-             commands."
-        ))
-        .into()),
+    if line.global("response") {
+        return write_out(&to_json(line, &success_json(response)));
     }
-}
-
-fn to_json(
-    opts: &Opts,
-    value: &impl serde::Serialize,
-) -> anyhow::Result<String> {
-    Ok(if opts.pretty {
-        serde_json::to_string_pretty(value)?
-    } else {
-        serde_json::to_string(value)?
-    })
-}
-
-fn last_sync() -> Option<String> {
-    let config = rbw::config::Config::load().ok()?;
-    let email = config.email.as_ref()?;
-    let path = rbw::dirs::db_file(&config.server_name(), email);
-    let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
-    Some(humantime::format_rfc3339_millis(mtime).to_string())
-}
-
-fn status(opts: &Opts) -> anyhow::Result<String> {
-    #[derive(serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Status {
-        server_url: Option<String>,
-        last_sync: Option<String>,
-        user_email: Option<String>,
-        status: &'static str,
-    }
-    let config = rbw::config::Config::load().unwrap_or_default();
-    let logged_in = load_db().is_ok_and(|db| !db.needs_login());
-    let status = if !logged_in {
-        "unauthenticated"
-    } else if super::unlocked().is_ok() {
-        "unlocked"
-    } else {
-        "locked"
-    };
-    to_json(
-        opts,
-        &Status {
-            server_url: config.base_url.clone(),
-            last_sync: last_sync().filter(|_| logged_in),
-            user_email: config.email.filter(|_| logged_in),
-            status,
+    let out = match response {
+        Response::Nothing | Response::File { .. } => return Ok(()),
+        Response::Text(text) => text,
+        Response::Message { raw, .. } if line.global("raw") => {
+            raw.unwrap_or_default()
+        }
+        Response::Message { title, message, .. } => match message {
+            Some(message) => format!("{title}\n{message}"),
+            None => title,
         },
-    )
-}
-
-#[derive(serde::Serialize)]
-struct Folder {
-    name: String,
-    object: &'static str,
-    id: Option<String>,
-}
-
-fn folders() -> anyhow::Result<Vec<Folder>> {
-    let mut db = load_db()?;
-    let mut folders: Vec<Folder> = super::mcp::server_folders(&mut db)?
-        .into_iter()
-        .map(|(id, name)| Folder {
-            name,
-            object: "folder",
-            id: Some(id),
-        })
-        .collect();
-    folders.sort_by_cached_key(|f| f.name.to_lowercase());
-    folders.push(Folder {
-        name: "No Folder".to_string(),
-        object: "folder",
-        id: Some(String::new()),
-    });
-    Ok(folders)
-}
-
-// bw's basic search: every word of the query occurs in the name, the
-// subtitle (username, card brand and last digits, identity name, SSH key
-// fingerprint), a URI's host name or the notes, or is the start of the id.
-// shortcut: no Unicode NFD folding, so "zolw" does not find "żółw" as bw does;
-// add it if users ask.
-fn search_matches(cipher: &DecryptedCipher, query: &str) -> bool {
-    let query = query.trim().to_lowercase();
-    let has = |s: &str, term: &str| s.to_lowercase().contains(term);
-    let subtitle = subtitle(&cipher.data);
-    let hosts: Vec<String> = match &cipher.data {
-        DecryptedData::Login {
-            uris: Some(uris), ..
-        } => uris.iter().filter_map(|u| host_name(&u.uri)).collect(),
-        _ => vec![],
+        Response::Json(json) | Response::Template(json) => {
+            to_json(line, &json)
+        }
+        Response::List(list) => to_json(line, &list.into()),
     };
-    query.split_whitespace().all(|term| {
-        has(&cipher.name, term)
-            || (term.len() >= 8 && cipher.id.starts_with(term))
-            || subtitle.as_deref().is_some_and(|s| has(s, term))
-            || hosts.iter().any(|h| has(h, term))
-            || cipher.notes.as_deref().is_some_and(|n| has(n, term))
-    })
+    write_out(&out)
 }
 
-fn subtitle(data: &DecryptedData) -> Option<String> {
-    match data {
-        DecryptedData::Login { username, .. } => username.clone(),
-        DecryptedData::Card { brand, number, .. } => {
-            let mut s = brand.clone();
-            if let Some(number) = number.as_deref().filter(|n| n.len() >= 4) {
-                let s = s.get_or_insert_with(String::new);
-                if !s.is_empty() {
-                    s.push_str(", ");
-                }
-                // bw shows the last 5 digits of an Amex card
-                let amex = number.len() >= 5
-                    && (number.starts_with("34") || number.starts_with("37"));
-                let count = if amex { 5 } else { 4 };
-                s.push('*');
-                s.push_str(
-                    number.get(number.len() - count..).unwrap_or(number),
-                );
+fn success_json(response: Response) -> Value {
+    let data = match response {
+        Response::Nothing | Response::File { .. } => None,
+        Response::Text(text) => {
+            Some(json!({ "object": "string", "data": text }))
+        }
+        Response::Message {
+            title,
+            message,
+            raw,
+        } => {
+            let mut json = json!({
+                "noColor": false,
+                "object": "message",
+                "title": title,
+                "message": message,
+            });
+            if let Some(raw) = raw {
+                json["raw"] = raw.into();
             }
-            s
+            Some(json)
         }
-        DecryptedData::Identity {
-            first_name,
-            last_name,
-            ..
-        } => match (first_name, last_name) {
-            (None, None) => None,
-            (first, last) => Some(
-                [first.as_deref(), last.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ),
+        Response::Json(json) => Some(json),
+        Response::Template(json) => {
+            Some(json!({ "object": "template", "template": json }))
+        }
+        Response::List(list) => {
+            Some(json!({ "object": "list", "data": list }))
+        }
+    };
+    let mut json = json!({ "success": true });
+    if let Some(data) = data {
+        json["data"] = data;
+    }
+    json
+}
+
+fn error_json(e: &anyhow::Error) -> Value {
+    let mut json = json!({ "success": false, "message": format!("{e:#}") });
+    let data = e.downcast_ref::<BwError>().and_then(|e| e.data.as_ref());
+    if let Some(data) = data {
+        json["data"] = data.clone();
+    }
+    json
+}
+
+fn to_json(line: &Line, json: &Value) -> String {
+    if line.global("pretty") {
+        format!("{json:#}")
+    } else {
+        json.to_string()
+    }
+}
+
+// like bw, ends the line only on a terminal
+fn write_out(out: &str) -> anyhow::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(out.as_bytes())?;
+    if stdout.is_terminal() && !out.is_empty() {
+        stdout.write_all(b"\n")?;
+    }
+    stdout.flush()?;
+    Ok(())
+}
+
+fn run(line: &Line) -> anyhow::Result<Response> {
+    let session = line
+        .value("session")
+        .map(str::to_string)
+        .or_else(|| std::env::var("BW_SESSION").ok());
+    if line.command == ["serve"] {
+        Store::load(None)?.account()?;
+        return serve::run(line, session);
+    }
+    run_with(line, session)
+}
+
+fn run_with(
+    line: &Line,
+    session: Option<String>,
+) -> anyhow::Result<Response> {
+    let mut store = Store::load(session)?;
+    let arg = |i| line.arg(i).unwrap_or_default();
+    match line.command.as_slice() {
+        ["login"] => login(line, store),
+        ["logout"] => {
+            store.account()?;
+            store.update(|state| state.account = None)?;
+            Ok(message("You have logged out."))
+        }
+        ["lock"] => {
+            store.account()?;
+            store.lock()?;
+            Ok(message("Your vault is locked."))
+        }
+        ["unlock"] => unlock(line, store),
+        ["sync"] => {
+            let last_sync = store.account()?.last_sync.clone();
+            if line.flag("last") {
+                return Ok(Response::Text(last_sync));
+            }
+            store
+                .sync()
+                .map_err(|e| fail(&format!("Syncing failed: {e:#}")))?;
+            Ok(message("Syncing complete."))
+        }
+        ["status"] => Ok(Response::Template(status(&store))),
+        ["generate"] => Ok(Response::Text(generate(line))),
+        ["encode"] => {
+            if std::io::stdin().is_terminal() {
+                return Err(fail("No stdin was piped in."));
+            }
+            Ok(Response::Text(rbw::base64::encode(read_stdin()?)))
+        }
+        ["config"] => config(line, store),
+        ["receive"] | ["send", "receive"] => {
+            send::receive(&store, line, arg(0), interactive(line))
+        }
+        ["send", "template"] => {
+            Ok(Response::Template(send::template(arg(0))?))
+        }
+        ["send"] => {
+            let request = send::quick(line, arg(0))?;
+            let mut vault = open(line, store)?;
+            Ok(Response::Json(send::create(&mut vault, line, &request)?))
+        }
+        ["send", command] => {
+            run_send(line, open(line, store)?, command, arg(0))
+        }
+        ["list"] => {
+            check_object(
+                arg(0),
+                &[
+                    "items",
+                    "folders",
+                    "collections",
+                    "org-collections",
+                    "org-members",
+                    "organizations",
+                ],
+            )?;
+            list(line, open(line, store)?, arg(0))
+        }
+        ["get"] => {
+            check_object(
+                arg(0),
+                &[
+                    "item",
+                    "username",
+                    "password",
+                    "uri",
+                    "totp",
+                    "notes",
+                    "exposed",
+                    "attachment",
+                    "folder",
+                    "collection",
+                    "org-collection",
+                    "organization",
+                    "template",
+                    "fingerprint",
+                    "send",
+                ],
+            )?;
+            get(line, open(line, store)?, arg(0), arg(1))
+        }
+        ["create"] => {
+            check_object(
+                arg(0),
+                &["item", "attachment", "folder", "org-collection"],
+            )?;
+            create(line, open(line, store)?, arg(0))
+        }
+        ["edit"] => {
+            check_object(
+                arg(0),
+                &["item", "item-collections", "folder", "org-collection"],
+            )?;
+            edit(line, open(line, store)?, arg(0), &arg(1).to_lowercase())
+        }
+        ["delete"] => {
+            check_object(
+                arg(0),
+                &["item", "attachment", "folder", "org-collection"],
+            )?;
+            delete(line, open(line, store)?, arg(0), &arg(1).to_lowercase())
+        }
+        ["restore"] => {
+            check_object(arg(0), &["item"])?;
+            open(line, store)?.restore_item(&arg(1).to_lowercase())?;
+            Ok(Response::Nothing)
+        }
+        ["archive"] => {
+            check_object(arg(0), &["item"])?;
+            open(line, store)?.archive_item(&arg(1).to_lowercase())?;
+            Ok(Response::Nothing)
+        }
+        ["move" | "share"] => {
+            let mut vault = open(line, store)?;
+            Ok(Response::Json(vault.share_item(
+                &arg(0).to_lowercase(),
+                &arg(1).to_lowercase(),
+                &request(line, 2)?,
+            )?))
+        }
+        ["confirm"] => {
+            check_object(arg(0), &["org-member"])?;
+            let mut vault = open(line, store)?;
+            admin::confirm_member(line, &mut vault, &arg(1).to_lowercase())?;
+            Ok(Response::Nothing)
+        }
+        ["report"] => {
+            check_object(arg(0), &["password-health"])?;
+            Ok(Response::List(password_health(line, &open(line, store)?)?))
+        }
+        ["completion"] => match line.value("shell") {
+            Some("zsh") => Ok(message(&args::zsh_completion())),
+            None | Some("") => Err(fail("`shell` option was not provided.")),
+            Some(_) => Err(fail("Unsupported shell.")),
         },
-        DecryptedData::SshKey { fingerprint, .. } => fingerprint.clone(),
-        DecryptedData::SecureNote => None,
+        ["update"] => find_update(&store),
+        ["sdk-version"] => Ok(Response::Text(
+            concat!("rbw ", env!("CARGO_PKG_VERSION")).to_string(),
+        )),
+        ["export"] => export::run(line, &mut open(line, store)?),
+        ["import"] => import::run(line, open(line, store)?),
+        command => Err(unsupported(&format!("bw {}", command.join(" ")))),
     }
 }
 
-fn host_name(uri: &str) -> Option<String> {
-    url::Url::parse(uri)
-        .ok()
-        .filter(|u| u.host_str().is_some())
-        .or_else(|| url::Url::parse(&format!("http://{uri}")).ok())
-        .and_then(|u| u.host_str().map(str::to_string))
+fn check_object(object: &str, allowed: &[&str]) -> anyhow::Result<()> {
+    if allowed.contains(&object) {
+        return Ok(());
+    }
+    Err(fail(&format!(
+        "Unknown object \"{object}\". Allowed objects are: {}.",
+        allowed.join(", ")
+    )))
 }
 
-fn search(
-    db: &rbw::db::Db,
-    keep: impl Fn(&rbw::db::Entry, &DecryptedCipher) -> bool,
-) -> anyhow::Result<Vec<(rbw::db::Entry, DecryptedCipher)>> {
-    let mut found = vec![];
-    for (entry, cipher) in db
-        .entries
-        .iter()
-        .zip(decrypt_all(&db.entries, decrypt_full_cipher)?)
-    {
-        if keep(entry, &cipher) {
-            found.push((entry.clone(), cipher));
+fn interactive(line: &Line) -> bool {
+    !line.global("nointeraction")
+}
+
+// the vault, unlocked with the session key or else the master password
+fn open(line: &Line, store: Store) -> anyhow::Result<Vault> {
+    store.account()?;
+    if let Some(user_key) = store.session_user_key() {
+        return Vault::new(store, user_key);
+    }
+    if !interactive(line) {
+        return Err(fail("Vault is locked."));
+    }
+    let user_key = store.unlock(&prompt("Master password:", true)?)?;
+    Vault::new(store, user_key)
+}
+
+fn login(line: &Line, mut store: Store) -> anyhow::Result<Response> {
+    if line.flag("check") {
+        store.account()?;
+        return Ok(message("You are logged in!"));
+    }
+    if let Some(account) = &store.state.account {
+        return Err(fail(&format!(
+            "You are already logged in as {}.",
+            account.email
+        )));
+    }
+    let interactive = interactive(line);
+    if line.flag("sso") && interactive {
+        let identifier = line.value("sso").filter(|id| !id.is_empty());
+        let method = login_method(line)?;
+        let code = line.value("code").map(str::to_string);
+        store.login(&Login::Sso {
+            identifier: identifier.map(str::to_string),
+            method,
+            code,
+        })?;
+        return Ok(logged_in());
+    }
+    if line.flag("apikey") {
+        let ask = |variable: &str, name: &str| {
+            let value = match std::env::var(variable) {
+                Ok(value) => value,
+                Err(_) if interactive => prompt(&format!("{name}:"), false)?,
+                Err(_) => String::new(),
+            };
+            if value.trim().is_empty() {
+                return Err(fail(&format!("{name} is required.")));
+            }
+            Ok(value)
+        };
+        let id = ask("BW_CLIENTID", "client_id")?;
+        let secret = ask("BW_CLIENTSECRET", "client_secret")?;
+        if !id.starts_with("user") {
+            return Err(fail(
+                "Invalid API Key; Organization API Key currently not \
+                 supported",
+            ));
         }
+        store.login(&Login::ApiKey { id, secret })?;
+        return Ok(logged_in());
     }
-    found.sort_by_cached_key(|(_, c)| c.name.to_lowercase());
-    Ok(found)
+
+    let email = match line.arg(0) {
+        Some(email) if !email.is_empty() => email.to_string(),
+        _ if interactive => prompt("Email address:", false)?,
+        _ => String::new(),
+    };
+    if email.trim().is_empty() {
+        return Err(fail("Email address is required."));
+    }
+    if !email.contains('@') {
+        return Err(fail("Email address is invalid."));
+    }
+    let password = match given_password(line, line.arg(1), false)? {
+        Some(password) => password,
+        None if interactive => prompt("Master password:", true)?,
+        None => String::new(),
+    };
+    if password.is_empty() {
+        return Err(fail("Master password is required."));
+    }
+    let method = login_method(line)?;
+    let login = Login::Password {
+        email,
+        password: password.clone(),
+        method,
+        code: line.value("code").map(str::to_string),
+        interactive,
+    };
+    store.login(&login).map_err(|e| {
+        if e.to_string() != "Username or password is incorrect. Try again." {
+            return e;
+        }
+        let web_vault = store.state.urls.web_vault();
+        fail(&format!(
+            "Invalid master password. Confirm your email is correct and your \
+             account was created on {}.",
+            web_vault.trim_start_matches("https://")
+        ))
+    })?;
+    let user_key = store.unlock(&password)?;
+    let session = store.start_session(&user_key)?;
+    Ok(session_message("You are logged in!", session))
 }
 
-fn find_one(
-    db: &rbw::db::Db,
-    term: &str,
-    keep: impl Fn(&DecryptedCipher) -> bool,
-) -> anyhow::Result<(rbw::db::Entry, DecryptedCipher)> {
-    if let Some(entry) = db.entries.iter().find(|e| e.id == term) {
-        let cipher = decrypt_cipher(entry)?;
-        return if keep(&cipher) {
-            Ok((entry.clone(), cipher))
-        } else {
-            Err(not_found())
+fn login_method(line: &Line) -> anyhow::Result<Option<u8>> {
+    match line.value("method").map(parse_int) {
+        None => Ok(None),
+        Some(Some(method @ 0..=8)) => Ok(u8::try_from(method).ok()),
+        Some(_) => Err(fail("Invalid two-step login method.")),
+    }
+}
+
+// after a login without the master password
+fn logged_in() -> Response {
+    Response::Message {
+        title: "You are logged in!".to_string(),
+        message: Some(
+            "\nTo unlock your vault, use the `unlock` command. ex:\n\
+             $ bw unlock"
+                .to_string(),
+        ),
+        raw: None,
+    }
+}
+
+fn unlock(line: &Line, mut store: Store) -> anyhow::Result<Response> {
+    store.account()?;
+    if line.flag("check") {
+        return match store.session_user_key() {
+            Some(_) => Ok(message("Vault is unlocked!")),
+            None => Err(fail("Vault is locked.")),
         };
     }
-    // like bw, entries without the requested field drop out before an
-    // ambiguous match is an error
-    let mut found = search(db, |_, c| search_matches(c, term))?;
-    found.retain(|(_, c)| keep(c));
-    match found.len() {
-        0 => Err(not_found()),
-        1 => Ok(found.remove(0)),
-        _ => Err(multiple_results(found.iter().map(|(e, _)| e.id.as_str()))),
+    let password =
+        match given_password(line, line.arg(0), true)? {
+            Some(password) => password,
+            None if interactive(line) => prompt("Master password:", true)?,
+            None => return Err(fail(
+                "Master password is required. Try again in interactive mode \
+                 or provide a password file or environment variable.",
+            )),
+        };
+    let user_key = store.unlock(&password)?;
+    let session = store.start_session(&user_key)?;
+    Ok(session_message("Your vault is now unlocked!", session))
+}
+
+fn session_message(title: &str, session: String) -> Response {
+    Response::Message {
+        title: title.to_string(),
+        message: Some(format!(
+            "\nTo unlock your vault, set your session key to the \
+             `BW_SESSION` environment variable. ex:\n\
+             $ export BW_SESSION=\"{session}\"\n\
+             > $env:BW_SESSION=\"{session}\"\n\n\
+             You can also pass the session key to any command with the \
+             `--session` option. ex:\n\
+             $ bw list items --session {session}"
+        )),
+        raw: Some(session),
     }
 }
 
-fn multiple_results<'a>(ids: impl Iterator<Item = &'a str>) -> anyhow::Error {
-    let mut msg = "More than one result was found. Try getting a specific \
-                   object by `id` instead. The following objects were found:"
-        .to_string();
-    for id in ids {
-        msg.push('\n');
-        msg.push_str(id);
+// the password from the command line, a file or the environment
+fn given_password(
+    line: &Line,
+    argument: Option<&str>,
+    warn: bool,
+) -> anyhow::Result<Option<String>> {
+    if let Some(password) = argument.filter(|p| !p.is_empty()) {
+        return Ok(Some(password.to_string()));
     }
-    BwError(msg).into()
+    if let Some(file) = line.value("passwordfile") {
+        let content = read_file(std::path::Path::new(file))?;
+        let content = String::from_utf8(content)?;
+        let first = content.lines().next().unwrap_or_default();
+        return Ok(Some(first.to_string()).filter(|p| !p.is_empty()));
+    }
+    let Some(variable) = line.value("passwordenv") else {
+        return Ok(None);
+    };
+    let password = std::env::var(variable).ok().filter(|p| !p.is_empty());
+    if password.is_none() && warn {
+        eprintln!("Warning: Provided passwordenv {variable} is not set");
+    }
+    Ok(password)
 }
 
-fn list(opts: &Opts, what: Option<&str>) -> anyhow::Result<String> {
-    match what {
-        Some("items") => {
-            super::unlock()?;
-            let db = load_db()?;
-            let url = opts
-                .value("--url")
-                .map(|u| {
-                    url::Url::parse(u)
-                        .with_context(|| format!("couldn't parse url {u}"))
-                })
-                .transpose()?;
-            let term = opts.value("--search");
-            let folder = opts.value("--folderid");
-            let found = search(&db, |entry, c| {
-                term.is_none_or(|t| search_matches(c, t))
-                    && url.as_ref().is_none_or(|url| match &c.data {
-                        DecryptedData::Login {
-                            uris: Some(uris), ..
-                        } => uris
-                            .iter()
-                            .any(|u| matches_url(&u.uri, u.match_type, url)),
-                        _ => false,
-                    })
-                    && match folder {
-                        None => true,
-                        Some("null") => entry.folder_id.is_none(),
-                        Some("notnull") => entry.folder_id.is_some(),
-                        Some(id) => entry.folder_id.as_deref() == Some(id),
-                    }
-            })?;
-            let items: Vec<Item> =
-                found.iter().map(|(e, c)| Item::new(e, c)).collect();
-            to_json(opts, &items)
-        }
-        Some("folders") => {
-            super::unlock()?;
-            let term = opts.value("--search").map(str::to_lowercase);
-            let folders: Vec<Folder> = folders()?
-                .into_iter()
-                .filter(|f| {
-                    term.as_ref()
-                        .is_none_or(|t| f.name.to_lowercase().contains(t))
-                })
-                .collect();
-            to_json(opts, &folders)
-        }
-        Some(
-            "collections" | "organizations" | "org-collections"
-            | "org-members",
-        ) => Ok("[]".to_string()),
-        _ => Err(BwError(format!(
-            "Unknown object '{}'.",
-            what.unwrap_or_default()
-        ))
-        .into()),
+fn prompt(question: &str, hidden: bool) -> anyhow::Result<String> {
+    use rustix::termios::{
+        tcgetattr, tcsetattr, LocalModes, OptionalActions,
+    };
+
+    let stdin = std::io::stdin();
+    eprint!("? {question} ");
+    let shown = if hidden && stdin.is_terminal() {
+        let shown = tcgetattr(&stdin)?;
+        let mut quiet = shown.clone();
+        quiet.local_modes.remove(LocalModes::ECHO);
+        tcsetattr(&stdin, OptionalActions::Flush, &quiet)?;
+        Some(shown)
+    } else {
+        None
+    };
+    let mut answer = String::new();
+    let read = stdin.lock().read_line(&mut answer);
+    if let Some(shown) = shown {
+        tcsetattr(&stdin, OptionalActions::Now, &shown)?;
+        eprintln!();
     }
+    if read? == 0 {
+        return Err(fail("No answer was given."));
+    }
+    Ok(answer.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn status(store: &Store) -> Value {
+    let mut status = json!({
+        "serverUrl": store.state.urls.base,
+        "lastSync": store.state.account.as_ref().map(|a| &a.last_sync),
+    });
+    let Some(account) = &store.state.account else {
+        status["status"] = "unauthenticated".into();
+        return status;
+    };
+    status["userEmail"] = account.email.clone().into();
+    status["userId"] = account.id.clone().into();
+    let unlocked = store.session_user_key().is_some();
+    status["status"] = if unlocked { "unlocked" } else { "locked" }.into();
+    status
+}
+
+fn config(line: &Line, mut store: Store) -> anyhow::Result<Response> {
+    if line.arg(0).map(str::to_lowercase).as_deref() != Some("server") {
+        return Err(fail("Unknown setting."));
+    }
+    let given = line.arg(1).filter(|url| !url.trim().is_empty());
+    let has_option = ["web-vault", "api", "identity"]
+        .iter()
+        .chain(&["icons", "notifications", "events"])
+        .any(|name| line.flag(name));
+    if given.is_none() && !has_option {
+        let url = store.state.urls.base;
+        return Ok(Response::Text(
+            url.unwrap_or_else(|| "https://bitwarden.com".to_string()),
+        ));
+    }
+    if store.state.account.is_some() {
+        return Err(fail("Logout required before server config update."));
+    }
+    let base = given.filter(|url| {
+        !["null", "bitwarden.com", "https://bitwarden.com"].contains(url)
+    });
+    let option = |name: &str| line.value(name).and_then(full_url);
+    let urls = store::Urls {
+        base: base.and_then(full_url),
+        web_vault: option("web-vault"),
+        api: option("api"),
+        identity: option("identity"),
+    };
+    store.update(|state| state.urls = urls)?;
+    Ok(message("Saved setting `config`."))
+}
+
+fn full_url(url: &str) -> Option<String> {
+    let url = url.trim().trim_end_matches('/');
+    if url.is_empty() {
+        None
+    } else if url.starts_with("https://") || url.starts_with("http://") {
+        Some(url.to_string())
+    } else {
+        Some(format!("https://{url}"))
+    }
+}
+
+fn list(
+    line: &Line,
+    mut vault: Vault,
+    what: &str,
+) -> anyhow::Result<Response> {
+    let search = line.value("search").filter(|s| !s.trim().is_empty());
+    let organization = line.value("organizationid");
+    let found = match what {
+        "items" => vault.list_items(&Filter {
+            search,
+            url: line.value("url"),
+            folder: line.value("folderid"),
+            collection: line.value("collectionid"),
+            organization,
+            trash: line.flag("trash"),
+            archived: line.flag("archived") && vault.has_premium()?,
+        })?,
+        "folders" => vault.list_folders(search)?,
+        "collections" => vault.list_collections(search, organization)?,
+        "organizations" => vault.list_organizations(search)?,
+        _ => {
+            let organization =
+                organization.filter(|id| !id.is_empty()).ok_or_else(
+                    || fail("`organizationid` option is required."),
+                )?;
+            if what == "org-members" {
+                vault.list_org_members(organization)?
+            } else {
+                vault.list_org_collections(organization, search)?
+            }
+        }
+    };
+    Ok(Response::List(found))
 }
 
 fn get(
-    opts: &Opts,
-    what: Option<&str>,
-    term: Option<&str>,
-) -> anyhow::Result<String> {
-    let Some(term) = term else {
-        return Err(
-            BwError("error: missing required argument 'id'".into()).into()
-        );
-    };
-    super::unlock()?;
-    if what == Some("folder") {
-        let term_lower = term.to_lowercase();
-        let mut found: Vec<Folder> = folders()?
-            .into_iter()
-            .filter(|f| {
-                f.id.as_deref() == Some(term)
-                    || f.name.to_lowercase().contains(&term_lower)
-            })
-            .collect();
-        return match found.len() {
-            1 => to_json(opts, &found.remove(0)),
-            0 => Err(not_found()),
-            _ => Err(multiple_results(
-                found.iter().map(|f| f.id.as_deref().unwrap_or_default()),
-            )),
-        };
-    }
-    let db = load_db()?;
-    match what {
-        Some("item") => {
-            let (entry, cipher) = find_one(&db, term, |_| true)?;
-            to_json(opts, &Item::new(&entry, &cipher))
+    line: &Line,
+    mut vault: Vault,
+    what: &str,
+    id: &str,
+) -> anyhow::Result<Response> {
+    Ok(match what {
+        "item" => {
+            Response::Json(vault::show(&vault.find_item(id, |_| true)?))
         }
-        Some(
-            field @ ("password" | "username" | "totp" | "uri" | "notes"),
-        ) => {
-            let (_, cipher) =
-                find_one(&db, term, |c| field_value(c, field).is_some())?;
-            let value = field_value(&cipher, field).ok_or_else(not_found)?;
-            if field == "totp" {
-                generate_totp(&value)
-            } else {
-                Ok(value)
-            }
+        "username" | "password" | "uri" | "totp" | "notes" => {
+            Response::Text(get_field(&vault, what, id)?)
         }
-        Some("exposed") => Err(BwError(
-            "`bw get exposed` is not supported by rbw's bw".to_string(),
-        )
-        .into()),
-        _ => Err(BwError(format!(
-            "Unknown object '{}'.",
-            what.unwrap_or_default()
-        ))
-        .into()),
-    }
+        "exposed" => {
+            let password = get_field(&vault, "password", id)?;
+            let count = times_exposed(&vault.store, &password)?;
+            Response::Text(count.to_string())
+        }
+        "attachment" => {
+            let item = line
+                .value("itemid")
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| fail("--itemid <itemid> required."))?;
+            let (name, file) = vault.attachment(item, id)?;
+            save_file(line, file, name)?
+        }
+        "folder" | "collection" | "organization" => {
+            Response::Json(vault.find_named(what, id)?)
+        }
+        // bw prints this error as if it was the template
+        "template" if id == "send.text" || id == "send.file" => {
+            Response::Json(json!({
+                "success": false,
+                "message": format!(
+                    "Invalid template object. Use `bw send template {id}` \
+                     instead."
+                ),
+            }))
+        }
+        "template" => Response::Template(template(&id.to_lowercase())?),
+        "fingerprint" => {
+            Response::Text(vault.fingerprint(&id.to_lowercase())?)
+        }
+        "send" => return Err(fail("Unknown object.")),
+        _ => {
+            let id = id.to_lowercase();
+            Response::Json(admin::get_collection(line, &mut vault, &id)?)
+        }
+    })
 }
 
-// the field `bw get <field>` prints (the TOTP secret for totp), if it is
-// not blank
-fn field_value(cipher: &DecryptedCipher, field: &str) -> Option<String> {
-    let value = match (&cipher.data, field) {
-        (_, "notes") => cipher.notes.as_ref(),
-        (DecryptedData::Login { password, .. }, "password") => {
-            password.as_ref()
+fn get_field(vault: &Vault, field: &str, id: &str) -> anyhow::Result<String> {
+    let value = |item: &Value| {
+        let value = match field {
+            "notes" => &item["notes"],
+            "uri" => &item["login"]["uris"][0]["uri"],
+            _ => &item["login"][field],
+        };
+        value
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+    };
+    let item = vault.find_item(id, |item| value(item).is_some())?;
+    // shown, since a user may not be allowed to see the password
+    let value = value(&vault::show(&item)).ok_or_else(|| {
+        let name = if field == "totp" { "TOTP" } else { field };
+        fail(&format!("No {name} available for this login."))
+    })?;
+    if field == "totp" {
+        return super::generate_totp(&value)
+            .map_err(|_| fail("Couldn't generate TOTP code."));
+    }
+    Ok(value)
+}
+
+// asks Have I Been Pwned, which gets only the first digits of the hash
+fn times_exposed(store: &Store, password: &str) -> anyhow::Result<u64> {
+    use sha1::Digest as _;
+
+    let hash = format!("{:X}", sha1::Sha1::digest(password));
+    let (start, end) = hash.split_at(5);
+    let url = format!("https://api.pwnedpasswords.com/range/{start}");
+    let hashes = store.fetch("GET", &url, None, &Body::None)?;
+    Ok(String::from_utf8(hashes)?
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(rest, _)| *rest == end)
+        .and_then(|(_, count)| count.trim().parse().ok())
+        .unwrap_or(0))
+}
+
+fn password_health(line: &Line, vault: &Vault) -> anyhow::Result<Vec<Value>> {
+    let password = |item: &Value| -> Option<String> {
+        let password = item["login"]["password"].as_str()?;
+        (item["type"] == 1 && !password.is_empty())
+            .then(|| password.to_string())
+    };
+    let logins: Vec<(Value, String)> = vault
+        .items()?
+        .into_iter()
+        .filter(|item| !item["deletedDate"].is_string())
+        .filter_map(|item| password(&item).map(|p| (item, p)))
+        .collect();
+    let check_exposed = !line.flag("no-check-exposed");
+    if !line.global("quiet") {
+        let count = logins.len();
+        if check_exposed {
+            eprintln!("Checking {count} logins against Have I Been Pwned...");
+        } else {
+            eprintln!("Analyzing {count} logins...");
         }
-        (DecryptedData::Login { username, .. }, "username") => {
-            username.as_ref()
+    }
+    let mut passwords = std::collections::BTreeMap::new();
+    for (_, password) in &logins {
+        *passwords.entry(password.as_str()).or_insert(0) += 1;
+    }
+    let mut exposed = std::collections::HashMap::new();
+    if check_exposed {
+        let all: Vec<&str> = passwords.keys().copied().collect();
+        // a request takes about 0.1 s, too long for a large vault one by one
+        for some in all.chunks(16) {
+            let store = &vault.store;
+            std::thread::scope(|scope| {
+                let checks: Vec<_> = some
+                    .iter()
+                    .map(|p| (*p, scope.spawn(|| times_exposed(store, p))))
+                    .collect();
+                for (password, check) in checks {
+                    // unwrap is safe because the check does not panic
+                    exposed.insert(password, check.join().unwrap());
+                }
+            });
         }
-        (DecryptedData::Login { totp, .. }, "totp") => totp.as_ref(),
-        (DecryptedData::Login { uris, .. }, "uri") => {
-            uris.as_ref().and_then(|u| u.first()).map(|u| &u.uri)
+    }
+    Ok(logins
+        .iter()
+        .map(|(item, password)| {
+            let reused = passwords[password.as_str()];
+            let found = exposed.get(password.as_str());
+            let count = found
+                .and_then(|found| found.as_ref().ok())
+                .filter(|count| **count > 0);
+            let error = found.and_then(|found| found.as_ref().err());
+            json!({
+                "object": "password-health",
+                "id": item["id"],
+                "name": item["name"],
+                "passwordStrength": strength(
+                    password,
+                    item["login"]["username"].as_str().unwrap_or_default(),
+                ),
+                "reuseCount": (reused > 1).then_some(reused),
+                "exposed": count.is_some(),
+                "exposedCount": count,
+                "exposedError": error.map(ToString::to_string),
+            })
+        })
+        .collect())
+}
+
+fn strength(password: &str, username: &str) -> u8 {
+    let name = username.split_once('@').map_or("", |(name, _)| name);
+    let name = name.trim().to_lowercase();
+    let inputs: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    zxcvbn::zxcvbn(password, &inputs).score().into()
+}
+
+fn find_update(store: &Store) -> anyhow::Result<Response> {
+    let api = env!("CARGO_PKG_REPOSITORY").replacen(
+        "github.com/",
+        "api.github.com/repos/",
+        1,
+    );
+    let url = format!("{api}/releases/latest");
+    let release = store.fetch("GET", &url, None, &Body::None);
+    if let Some(status) = store::status(&release) {
+        return Err(fail(&format!("Error contacting update API: {status}")));
+    }
+    let release = store::parse(&release?)?;
+    let tag = store::text(&release, "tag_name")?;
+    if tag == concat!("v", env!("CARGO_PKG_VERSION")) {
+        return Ok(message("No update available."));
+    }
+    let url = store::text(&release, "html_url")?;
+    let notes = release["body"].as_str().unwrap_or_default();
+    let gap = if notes.is_empty() { "" } else { "\n\n" };
+    Ok(Response::Message {
+        title: format!("A new version is available: {tag}"),
+        message: Some(format!(
+            "{notes}{gap}You can download this update at {url}"
+        )),
+        raw: Some(url),
+    })
+}
+
+fn template(name: &str) -> anyhow::Result<Value> {
+    let access = json!({
+        "id": "00000000-0000-0000-0000-000000000000",
+        "readOnly": false,
+        "hidePasswords": false,
+        "manage": false,
+    });
+    Ok(match name {
+        "item" => json!({
+            "type": 1,
+            "favorite": false,
+            "reprompt": 0,
+            "name": "Item name",
+            "notes": "Some notes about this item.",
+            "fields": [],
+            "passwordHistory": [],
+        }),
+        "item.field" => json!({
+            "type": 0,
+            "name": "Field name",
+            "value": "Some value",
+        }),
+        "item.login" => json!({
+            "uris": [],
+            "username": "jdoe",
+            "password": "myp@ssword123",
+            "totp": "JBSWY3DPEHPK3PXP",
+            "httpAuthenticationEnabled": false,
+            "fido2Credentials": [],
+        }),
+        "item.login.uri" => json!({ "uri": "https://google.com" }),
+        "item.card" => json!({
+            "cardholderName": "John Doe",
+            "brand": "visa",
+            "number": "4242424242424242",
+            "expMonth": "04",
+            "expYear": "2023",
+            "code": "123",
+        }),
+        "item.identity" => json!({
+            "title": "Mr",
+            "firstName": "John",
+            "middleName": "William",
+            "lastName": "Doe",
+            "address1": "123 Any St",
+            "address2": "Apt #123",
+            "city": "New York",
+            "state": "NY",
+            "postalCode": "10001",
+            "country": "US",
+            "company": "Acme Inc.",
+            "email": "john@company.com",
+            "phone": "5555551234",
+            "ssn": "000-123-4567",
+            "username": "jdoe",
+            "passportNumber": "US-123456789",
+            "licenseNumber": "D123-12-123-12333",
+        }),
+        "item.securenote" => json!({ "type": 0 }),
+        "item.bankaccount" => {
+            return Err(fail("Bank account item type is not available."))
         }
-        _ => None,
-    }?;
-    (!value.trim().is_empty()).then(|| value.clone())
+        "item.driverslicense" => {
+            return Err(fail("Driver's license item type is not available."))
+        }
+        "item.passport" => {
+            return Err(fail("Passport item type is not available."))
+        }
+        "folder" => json!({ "name": "Folder name" }),
+        "collection" => json!({
+            "organizationId": "00000000-0000-0000-0000-000000000000",
+            "name": "Collection name",
+            "externalId": null,
+        }),
+        "item-collections" => json!(["collection-id1", "collection-id2"]),
+        "org-collection" => json!({
+            "organizationId": "00000000-0000-0000-0000-000000000000",
+            "name": "Collection name",
+            "externalId": null,
+            "groups": [access, access],
+            "users": [access, access],
+        }),
+        _ => return Err(fail("Unknown template object.")),
+    })
+}
+
+fn required<'a>(line: &'a Line, name: &str) -> anyhow::Result<&'a str> {
+    line.value(name)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| fail(&format!("`{name}` option is required.")))
+}
+
+fn create(
+    line: &Line,
+    mut vault: Vault,
+    what: &str,
+) -> anyhow::Result<Response> {
+    let created = match what {
+        "attachment" => {
+            let item = required(line, "itemid")?.to_lowercase();
+            let path = std::path::absolute(required(line, "file")?)?;
+            if !path.exists() {
+                return Err(fail(&format!(
+                    "Cannot find file at {}",
+                    path.display()
+                )));
+            }
+            let name = path
+                .file_name()
+                .ok_or_else(|| fail("File name not provided."))?;
+            vault.create_attachment(
+                &item,
+                &name.to_string_lossy(),
+                &read_file(&path)?,
+            )?
+        }
+        "item" => vault.create_item(&request(line, 1)?)?,
+        "folder" => vault.save_folder(None, &request(line, 1)?)?,
+        _ => {
+            let request = request(line, 1)?;
+            admin::save_collection(line, &mut vault, None, &request)?
+        }
+    };
+    Ok(Response::Json(created))
+}
+
+fn edit(
+    line: &Line,
+    mut vault: Vault,
+    what: &str,
+    id: &str,
+) -> anyhow::Result<Response> {
+    let request = request(line, 2)?;
+    let edited = match what {
+        "item" => vault.edit_item(id, &request)?,
+        "item-collections" => vault.edit_item_collections(id, &request)?,
+        "folder" => vault.save_folder(Some(id), &request)?,
+        _ => admin::save_collection(line, &mut vault, Some(id), &request)?,
+    };
+    Ok(Response::Json(edited))
 }
 
 fn delete(
-    opts: &Opts,
-    what: Option<&str>,
-    id: Option<&str>,
-) -> anyhow::Result<String> {
-    if what != Some("item") {
-        return Err(
-            BwError("rbw's bw can only delete items".to_string()).into()
-        );
+    line: &Line,
+    mut vault: Vault,
+    what: &str,
+    id: &str,
+) -> anyhow::Result<Response> {
+    match what {
+        "item" => vault.delete_item(id, line.flag("permanent"))?,
+        "attachment" => {
+            let item = required(line, "itemid")?;
+            vault.delete_attachment(&item.to_lowercase(), id)?;
+        }
+        "folder" => vault.delete_folder(id)?,
+        _ => admin::delete_collection(line, &mut vault, id)?,
     }
-    let id = id.ok_or_else(not_found)?;
-    super::unlock()?;
-    let mut db = load_db()?;
-    if !db.entries.iter().any(|e| e.id == id) {
-        return Err(not_found());
-    }
-    let access_token = db.access_token.clone().context("not logged in")?;
-    let refresh_token = db.refresh_token.clone().context("not logged in")?;
-    let trash = !opts.flag(&["--permanent", "-p"]);
-    if let (Some(access_token), ()) =
-        rbw::actions::remove(&access_token, &refresh_token, id, trash)?
-    {
-        db.access_token = Some(access_token);
-        super::save_db(&db)?;
-    }
-    crate::actions::sync()?;
-    Ok(String::new())
+    Ok(Response::Nothing)
 }
 
-fn config(what: Option<&str>, value: Option<&str>) -> anyhow::Result<String> {
-    if what != Some("server") {
-        return Err(BwError(
-            "rbw's bw only supports `bw config server`".to_string(),
-        )
-        .into());
-    }
-    if let Some(url) = value {
-        super::config_set("base_url", url)?;
-        return Ok("Saved setting `config`.".to_string());
-    }
-    let config = rbw::config::Config::load().unwrap_or_default();
-    Ok(config
-        .base_url
-        .unwrap_or_else(|| "https://vault.bitwarden.com".to_string()))
+fn run_send(
+    line: &Line,
+    mut vault: Vault,
+    command: &str,
+    id: &str,
+) -> anyhow::Result<Response> {
+    Ok(Response::Json(match command {
+        "list" => return Ok(Response::List(send::list(&vault)?)),
+        "get" => {
+            let send = send::find(&vault, id)?;
+            if line.flag("text") {
+                let text = send["text"]["text"].as_str();
+                return Ok(Response::File {
+                    name: String::new(),
+                    content: text.unwrap_or_default().as_bytes().to_vec(),
+                });
+            }
+            send
+        }
+        "create" => send::create(&mut vault, line, &request(line, 0)?)?,
+        "edit" => send::edit(&mut vault, line, &request(line, 0)?)?,
+        "remove-password" => send::remove_password(&mut vault, id)?,
+        _ => {
+            send::delete(&mut vault, id)?;
+            return Ok(Response::Nothing);
+        }
+    }))
 }
 
-fn generate(opts: &Opts) -> anyhow::Result<String> {
-    use rand::seq::{IndexedMutRandom as _, IndexedRandom as _};
+// Base64-encoded JSON from the command line or stdin. Like Node, takes both
+// alphabets, with and without padding.
+fn request(line: &Line, i: usize) -> anyhow::Result<Value> {
+    let encoded = match line.arg(i).filter(|arg| !arg.is_empty()) {
+        Some(arg) => arg.to_string(),
+        None if std::io::stdin().is_terminal() => String::new(),
+        None => String::from_utf8(read_stdin()?)?,
+    };
+    if encoded.is_empty() {
+        return Err(fail("`requestJson` was not provided."));
+    }
+    decode_request(&encoded)
+        .ok_or_else(|| fail("Error parsing the encoded request data."))
+}
+
+fn decode_request(encoded: &str) -> Option<Value> {
+    let encoded: String = encoded
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '=')
+        .map(|c| match c {
+            '+' => '-',
+            '/' => '_',
+            c => c,
+        })
+        .collect();
+    let json = rbw::base64::decode_url_safe_no_pad(encoded).ok()?;
+    serde_json::from_slice(&json)
+        .ok()
+        .filter(|json: &Value| json.is_object() || json.is_array())
+}
+
+fn read_stdin() -> anyhow::Result<Vec<u8>> {
+    let mut input = vec![];
+    std::io::stdin().read_to_end(&mut input)?;
+    Ok(input)
+}
+
+fn read_file(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    std::fs::read(path)
+        .with_context(|| format!("failed to read {}", path.display()))
+}
+
+fn save_file(
+    line: &Line,
+    content: Vec<u8>,
+    name: String,
+) -> anyhow::Result<Response> {
+    let output = line.value("output").filter(|output| !output.is_empty());
+    if output.is_none() && line.global("raw") {
+        return Ok(Response::File { name, content });
+    }
+    let path = std::path::absolute(output_path(output, &name))?;
+    if let Some(dir) = path.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut out| out.write_all(&content))
+        .map_err(|_| {
+            fail(&format!("Cannot save file to {}", path.display()))
+        })?;
+    let path = path.display().to_string();
+    Ok(Response::Message {
+        title: format!("Saved {path}"),
+        message: None,
+        raw: Some(path),
+    })
+}
+
+// The name comes from whoever made the attachment or Send, so only its last
+// part counts: "../../.zshrc" must not leave the directory.
+fn output_path(output: Option<&str>, name: &str) -> std::path::PathBuf {
+    let name = std::path::Path::new(name)
+        .file_name()
+        .unwrap_or_else(|| "bitwarden_file".as_ref());
+    match output {
+        None => name.into(),
+        Some(dir) if dir.ends_with('/') => {
+            std::path::Path::new(dir).join(name)
+        }
+        Some(path) => path.into(),
+    }
+}
+
+// JavaScript's parseInt: the number at the start of the text
+fn parse_int(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    let number: i64 = digits[..end].parse().ok()?;
+    Some(if text.starts_with('-') {
+        -number
+    } else {
+        number
+    })
+}
+
+fn generate(line: &Line) -> String {
+    use rand::seq::{IndexedRandom as _, SliceRandom as _};
+    use rand::Rng as _;
+
     let mut rng = rand::rng();
-    if opts.flag(&["--passphrase", "-p"]) {
-        let words: usize = opts
-            .value("--words")
-            .map_or(Ok(3), str::parse)
-            .context("--words must be a number")?;
-        anyhow::ensure!(words >= 3, "--words must be at least 3");
+    let number = |name: &str, default: i64, min: i64| {
+        let number = line.value(name).and_then(parse_int).unwrap_or(default);
+        usize::try_from(number.max(min)).unwrap_or_default()
+    };
+    if line.flag("passphrase") {
+        let count = number("words", 6, 3);
         let mut words: Vec<String> =
-            rbw::pwgen::pwgen(rbw::pwgen::Type::Diceware, words)
+            rbw::pwgen::pwgen(rbw::pwgen::Type::Diceware, count)
                 .split(' ')
                 .map(str::to_string)
                 .collect();
-        if opts.flag(&["--capitalize"]) {
-            for w in &mut words {
-                let mut c = w.chars();
-                if let Some(first) = c.next() {
-                    *w = first.to_uppercase().chain(c).collect();
-                }
+        if line.flag("capitalize") {
+            for word in &mut words {
+                word[..1].make_ascii_uppercase();
             }
         }
-        if opts.flag(&["--includeNumber"]) {
-            let digits: Vec<char> = ('0'..='9').collect();
-            if let Some(w) = words.choose_mut(&mut rng) {
-                w.push(*digits.choose(&mut rng).unwrap());
-            }
+        if line.flag("includeNumber") {
+            let i = rng.random_range(0..words.len());
+            words[i].push_str(&rng.random_range(0..10).to_string());
         }
-        return Ok(words.join(opts.value("--separator").unwrap_or("-")));
-    }
-    let length: usize = opts
-        .value("--length")
-        .map_or(Ok(14), str::parse)
-        .context("--length must be a number")?;
-    anyhow::ensure!(length >= 5, "Length must be at least 5.");
-    let mut classes: Vec<&[u8]> = vec![];
-    for (flag, class) in [
-        ("-u", &b"ABCDEFGHIJKLMNOPQRSTUVWXYZ"[..]),
-        ("-l", &b"abcdefghijklmnopqrstuvwxyz"[..]),
-        ("-n", &b"0123456789"[..]),
-        ("-s", &b"!@#$%^&*"[..]),
-    ] {
-        if opts.flag(&[flag]) {
-            classes.push(class);
-        }
-    }
-    if classes.is_empty() {
-        classes = vec![
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-            b"abcdefghijklmnopqrstuvwxyz",
-            b"0123456789",
-        ];
-    }
-    let all: Vec<u8> = classes.concat();
-    // one of each chosen class, like bw, then shuffle
-    let mut pw: Vec<u8> = classes
-        .iter()
-        .map(|c| *c.choose(&mut rng).unwrap())
-        .collect();
-    while pw.len() < length {
-        pw.push(*all.choose(&mut rng).unwrap());
-    }
-    rand::seq::SliceRandom::shuffle(&mut pw[..], &mut rng);
-    Ok(String::from_utf8(pw)?)
-}
-
-// bw's item JSON. rbw does not keep favorite, collections, attachments or
-// the creation and revision dates, so those keys are left out.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Item {
-    #[serde(rename = "type")]
-    ty: u8,
-    name: String,
-    reprompt: u8,
-    id: String,
-    object: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    organization_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    folder_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    notes: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    key: Option<String>,
-    fields: Vec<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    login: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    secure_note: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    card: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    identity: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ssh_key: Option<serde_json::Value>,
-    password_history: Vec<serde_json::Value>,
-}
-
-// bw leaves out keys whose value is null
-fn compact(pairs: &[(&str, Option<&String>)]) -> serde_json::Value {
-    serde_json::Value::Object(
-        pairs
-            .iter()
-            .filter_map(|(k, v)| {
-                v.map(|v| ((*k).to_string(), v.clone().into()))
-            })
-            .collect(),
-    )
-}
-
-impl Item {
-    fn new(entry: &rbw::db::Entry, c: &DecryptedCipher) -> Self {
-        let mut item = Self {
-            ty: 0,
-            name: c.name.clone(),
-            reprompt: u8::from(entry.master_password_reprompt()),
-            id: entry.id.clone(),
-            object: "item",
-            organization_id: entry.org_id.clone(),
-            folder_id: entry.folder_id.clone(),
-            notes: c.notes.clone(),
-            key: entry.key.clone(),
-            fields: c
-                .fields
-                .iter()
-                .map(|f| {
-                    let mut v = compact(&[
-                        ("name", f.name.as_ref()),
-                        ("value", f.value.as_ref()),
-                    ]);
-                    v["type"] = serde_json::json!(f
-                        .ty
-                        .unwrap_or(rbw::api::FieldType::Text));
-                    v
-                })
-                .collect(),
-            login: None,
-            secure_note: None,
-            card: None,
-            identity: None,
-            ssh_key: None,
-            password_history: c
-                .history
-                .iter()
-                .map(|h| {
-                    serde_json::json!({
-                        "lastUsedDate": h.last_used_date,
-                        "password": h.password,
-                    })
-                })
-                .collect(),
+        let separator = match line.value("separator").unwrap_or("-") {
+            "space" => " ".to_string(),
+            "empty" => String::new(),
+            other => other.chars().take(1).collect(),
         };
-        match &c.data {
-            DecryptedData::Login {
-                username,
-                password,
-                totp,
-                uris,
-            } => {
-                item.ty = 1;
-                let mut login = compact(&[
-                    ("username", username.as_ref()),
-                    ("password", password.as_ref()),
-                    ("totp", totp.as_ref()),
-                ]);
-                login["uris"] = uris
-                    .iter()
-                    .flatten()
-                    .map(|u| {
-                        let mut v = serde_json::json!({ "uri": u.uri });
-                        if let Some(m) = u.match_type {
-                            v["match"] = serde_json::json!(m);
-                        }
-                        v
-                    })
-                    .collect::<Vec<_>>()
-                    .into();
-                item.login = Some(login);
-            }
-            DecryptedData::SecureNote => {
-                item.ty = 2;
-                item.secure_note = Some(serde_json::json!({ "type": 0 }));
-            }
-            DecryptedData::Card {
-                cardholder_name,
-                number,
-                brand,
-                exp_month,
-                exp_year,
-                code,
-            } => {
-                item.ty = 3;
-                item.card = Some(compact(&[
-                    ("cardholderName", cardholder_name.as_ref()),
-                    ("brand", brand.as_ref()),
-                    ("number", number.as_ref()),
-                    ("expMonth", exp_month.as_ref()),
-                    ("expYear", exp_year.as_ref()),
-                    ("code", code.as_ref()),
-                ]));
-            }
-            DecryptedData::Identity {
-                title,
-                first_name,
-                middle_name,
-                last_name,
-                address1,
-                address2,
-                address3,
-                city,
-                state,
-                postal_code,
-                country,
-                phone,
-                email,
-                ssn,
-                license_number,
-                passport_number,
-                username,
-            } => {
-                item.ty = 4;
-                item.identity = Some(compact(&[
-                    ("title", title.as_ref()),
-                    ("firstName", first_name.as_ref()),
-                    ("middleName", middle_name.as_ref()),
-                    ("lastName", last_name.as_ref()),
-                    ("address1", address1.as_ref()),
-                    ("address2", address2.as_ref()),
-                    ("address3", address3.as_ref()),
-                    ("city", city.as_ref()),
-                    ("state", state.as_ref()),
-                    ("postalCode", postal_code.as_ref()),
-                    ("country", country.as_ref()),
-                    ("email", email.as_ref()),
-                    ("phone", phone.as_ref()),
-                    ("ssn", ssn.as_ref()),
-                    ("username", username.as_ref()),
-                    ("passportNumber", passport_number.as_ref()),
-                    ("licenseNumber", license_number.as_ref()),
-                ]));
-            }
-            DecryptedData::SshKey {
-                public_key,
-                fingerprint,
-                private_key,
-            } => {
-                item.ty = 5;
-                item.ssh_key = Some(compact(&[
-                    ("privateKey", private_key.as_ref()),
-                    ("publicKey", public_key.as_ref()),
-                    ("keyFingerprint", fingerprint.as_ref()),
-                ]));
-            }
-        }
-        item
+        return words.join(&separator);
     }
+
+    let classes = [
+        ("uppercase", "ABCDEFGHJKLMNPQRSTUVWXYZ", "IO", 1),
+        ("lowercase", "abcdefghijkmnopqrstuvwxyz", "l", 1),
+        ("number", "23456789", "01", number("minNumber", 1, 0)),
+        ("special", "!@#$%^&*", "", number("minSpecial", 1, 0)),
+    ];
+    let all_but_special = !classes.iter().any(|(name, ..)| line.flag(name));
+    let mut all = vec![];
+    let mut password = vec![];
+    for (name, characters, ambiguous, min) in classes {
+        if line.flag(name) || (all_but_special && name != "special") {
+            let mut class: Vec<char> = characters.chars().collect();
+            if !line.flag("ambiguous") {
+                class.extend(ambiguous.chars());
+            }
+            // unwrap is safe because no class is empty
+            password.extend(
+                std::iter::repeat_with(|| *class.choose(&mut rng).unwrap())
+                    .take(min),
+            );
+            all.extend(class);
+        }
+    }
+    let rest = number("length", 14, 5).saturating_sub(password.len());
+    // unwrap is safe because at least one class is on
+    password.extend(
+        std::iter::repeat_with(|| *all.choose(&mut rng).unwrap()).take(rest),
+    );
+    password.shuffle(&mut rng);
+    password.into_iter().collect()
+}
+
+fn now() -> String {
+    humantime::format_rfc3339_millis(std::time::SystemTime::now()).to_string()
+}
+
+// a date with milliseconds, as JavaScript prints it
+fn iso(date: &Value) -> Value {
+    date.as_str()
+        .and_then(|date| humantime::parse_rfc3339(date).ok())
+        .map_or_else(
+            || date.clone(),
+            |date| humantime::format_rfc3339_millis(date).to_string().into(),
+        )
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
 
-    fn opts(args: &[&str]) -> Opts {
-        Opts::parse(
-            &args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn parses_bw_arguments() {
-        let o = opts(&[
-            "list",
-            "items",
-            "--search",
-            "git",
-            "--session",
-            "x",
-            "--pretty",
-        ]);
-        assert_eq!(o.args, ["list", "items"]);
-        assert_eq!(o.value("--search"), Some("git"));
-        assert!(o.pretty);
-        let o = opts(&["generate", "-uln", "--length=20"]);
-        assert!(o.flag(&["-u"]) && o.flag(&["-l"]) && o.flag(&["-n"]));
-        assert!(!o.flag(&["-s"]));
-        assert_eq!(o.value("--length"), Some("20"));
-    }
-
-    #[test]
-    fn searches_like_bw() {
-        let cipher = |name: &str, data| DecryptedCipher {
-            id: "5bbbfa21-c09e-4df1-a8c8-5f010584bbbb".to_string(),
-            folder: None,
-            name: name.to_string(),
-            data,
-            fields: vec![],
-            notes: Some("line1\nline2".to_string()),
-            history: vec![],
-        };
-        let login = cipher(
-            "GitHub",
-            DecryptedData::Login {
-                username: Some("Dean".to_string()),
-                password: Some("pw".to_string()),
-                totp: None,
-                uris: Some(vec![super::super::DecryptedUri {
-                    uri: "https://www.github.com/login?x=1".to_string(),
-                    match_type: None,
-                }]),
-            },
-        );
-        for (query, found) in [
-            ("dean", true),
-            ("hub DEAN", true),
-            ("hub gmail", false),
-            ("www.github", true),
-            ("login", false),
-            ("line2", true),
-            ("5bbbfa21", true),
-            ("5bbbfa2", false),
-            ("https", false),
-        ] {
-            assert_eq!(search_matches(&login, query), found, "{query}");
+    fn generated(args: &str) -> String {
+        let argv: Vec<String> = std::iter::once("generate")
+            .chain(args.split_whitespace())
+            .map(str::to_string)
+            .collect();
+        match args::parse(&argv) {
+            Ok(Parsed::Run(line)) => generate(&line),
+            _ => panic!("{args}"),
         }
-        let card = cipher(
-            "Amex",
-            DecryptedData::Card {
-                cardholder_name: None,
-                number: Some("371449635398431".to_string()),
-                brand: Some("Amex".to_string()),
-                exp_month: None,
-                exp_year: None,
-                code: None,
-            },
-        );
-        assert_eq!(subtitle(&card.data).as_deref(), Some("Amex, *98431"));
-        assert!(search_matches(&card, "*98431"));
     }
 
     #[test]
     fn generates_like_bw() {
-        let pw =
-            generate(&opts(&["generate", "-n", "--length", "12"])).unwrap();
-        assert_eq!(pw.len(), 12);
-        assert!(pw.bytes().all(|b| b.is_ascii_digit()));
-        let pw = generate(&opts(&["generate", "-u", "-s"])).unwrap();
-        assert_eq!(pw.len(), 14);
-        assert!(pw.bytes().any(|b| b.is_ascii_uppercase()));
-        assert!(pw.bytes().any(|b| b"!@#$%^&*".contains(&b)));
-        let pp = generate(&opts(&[
-            "generate",
-            "-p",
-            "--words",
-            "4",
-            "--separator",
-            "_",
-        ]))
-        .unwrap();
-        assert_eq!(pp.split('_').count(), 4);
-        assert!(generate(&opts(&["generate", "--length", "4"])).is_err());
+        // minimums win over the length
+        let password = generated("-uln --length 5 --minNumber 4");
+        assert_eq!(password.len(), 6);
+        let digits = password.chars().filter(char::is_ascii_digit).count();
+        assert_eq!(digits, 4);
+        assert_eq!(generated("-s").len(), 14);
+        assert!(!generated("-s").contains(|c: char| c.is_alphanumeric()));
+        assert_eq!(generated("--length abc").len(), 14);
+        assert_eq!(generated("--length 1").len(), 5);
+        assert!(
+            !generated("--ambiguous --length 2000").contains(['I', 'l', '0'])
+        );
+
+        let phrase = generated("-p --words 1 -c --separator space");
+        assert_eq!(phrase.split(' ').count(), 3);
+        assert!(phrase.starts_with(|c: char| c.is_ascii_uppercase()));
+        assert!(generated("-p --includeNumber")
+            .contains(|c: char| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn decodes_requests_like_node() {
+        let json = json!({ "a": "??>>" });
+        for encoded in ["eyJhIjoiPz8+PiJ9\n", "eyJhIjoiPz8-PiJ9"] {
+            assert_eq!(decode_request(encoded), Some(json.clone()));
+        }
+        assert_eq!(decode_request("%%%"), None);
+        assert_eq!(decode_request("bnVsbA=="), None);
+    }
+
+    #[test]
+    fn a_file_name_cannot_choose_the_directory() {
+        let path = |output, name| {
+            output_path(output, name).to_string_lossy().into_owned()
+        };
+        assert_eq!(path(None, "../../.zshrc"), ".zshrc");
+        assert_eq!(path(Some("out/"), "/etc/passwd"), "out/passwd");
+        assert_eq!(path(Some("out/a.txt"), "x"), "out/a.txt");
+        assert_eq!(path(None, ".."), "bitwarden_file");
+    }
+
+    #[test]
+    fn urls_and_dates_are_completed() {
+        assert_eq!(
+            full_url(" localhost:18080/ ").as_deref(),
+            Some("https://localhost:18080")
+        );
+        assert_eq!(full_url("http://a//").as_deref(), Some("http://a"));
+        assert_eq!(
+            iso(&json!("2026-12-24T18:18:42.991456Z")),
+            json!("2026-12-24T18:18:42.991Z")
+        );
+        assert_eq!(iso(&Value::Null), Value::Null);
     }
 }

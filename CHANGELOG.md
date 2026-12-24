@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+* `rbw bw` now stands in for the official CLI completely enough for programs
+  that call `bw`, such as the Bitwarden extension for Raycast: `create`,
+  `edit`, `restore`, `archive`, `move`, `export`, `send`, `receive`,
+  attachments, collections, organizations, `login --apikey`, `login --sso`,
+  `import`, `serve`, `confirm`, `report`, `--response` and all item fields.
+  See [docs/bw.md](docs/bw.md).
+* **Breaking:** for that, `rbw bw` has its own login and session key, as the
+  official CLI has. Run `rbw bw login` once, and pass the key that
+  `rbw bw unlock --raw` prints in `BW_SESSION`. It no longer uses the login,
+  agent and pinentry of the other `rbw` commands.
+* Building from source needs Rust 1.89.
+
 ## [1.17.0] - 2026-12-24
 
 ### Added

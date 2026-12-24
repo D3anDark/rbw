@@ -47,6 +47,18 @@ pub fn db_file(server: &str, email: &str) -> std::path::PathBuf {
     cache_dir().join(format!("{server}:{email}.json"))
 }
 
+// next to the official Bitwarden CLI's data.json
+pub fn bw_file() -> std::path::PathBuf {
+    let dir = match std::env::var_os("BITWARDENCLI_APPDATA_DIR") {
+        Some(dir) if !dir.is_empty() => dir.into(),
+        _ => directories::BaseDirs::new()
+            .unwrap()
+            .config_dir()
+            .join("Bitwarden CLI"),
+    };
+    dir.join("rbw-bw.json")
+}
+
 pub fn pid_file() -> std::path::PathBuf {
     runtime_dir().join("pidfile")
 }
