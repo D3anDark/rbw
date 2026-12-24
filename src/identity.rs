@@ -17,8 +17,24 @@ impl Identity {
         memory: Option<u32>,
         parallelism: Option<u32>,
     ) -> Result<Self> {
-        let email = email.trim().to_lowercase();
+        Self::with_salt(
+            &email.trim().to_lowercase(),
+            password,
+            kdf,
+            iterations,
+            memory,
+            parallelism,
+        )
+    }
 
+    pub fn with_salt(
+        salt: &str,
+        password: &crate::locked::Password,
+        kdf: crate::api::KdfType,
+        iterations: u32,
+        memory: Option<u32>,
+        parallelism: Option<u32>,
+    ) -> Result<Self> {
         let iterations = std::num::NonZeroU32::new(iterations)
             .ok_or(Error::Pbkdf2ZeroIterations)?;
 
@@ -31,7 +47,7 @@ impl Identity {
             crate::api::KdfType::Pbkdf2 => {
                 pbkdf2::pbkdf2::<hmac::Hmac<sha2::Sha256>>(
                     password.password(),
-                    email.as_bytes(),
+                    salt.as_bytes(),
                     iterations.get(),
                     enc_key,
                 )
@@ -40,7 +56,7 @@ impl Identity {
 
             crate::api::KdfType::Argon2id => {
                 let mut hasher = sha2::Sha256::new();
-                hasher.update(email.as_bytes());
+                hasher.update(salt.as_bytes());
                 let salt = hasher.finalize();
 
                 let argon2_config = argon2::Argon2::new(
@@ -86,7 +102,7 @@ impl Identity {
         let master_password_hash = crate::locked::PasswordHash::new(hash);
 
         Ok(Self {
-            email: email.clone(),
+            email: salt.to_string(),
             keys,
             master_password_hash,
         })

@@ -54,6 +54,15 @@ skip = [
     { name = "rand_chacha", version = "0.9.0" },
     { name = "getrandom", version = "0.2.16" },
     { name = "getrandom", version = "0.3.4" },
+    # totp-rs and zip
+    { name = "constant_time_eq", version = "0.3.1" },
+]
+skip-tree = [
+    # keepass is on the RustCrypto releases after digest 0.10, rsa and ssh-key
+    # are still before them
+    { name = "keepass", version = "0.18" },
+    # derive_builder is on darling 0.20
+    { name = "zxcvbn", version = "3.1" },
 ]
 
 [licenses]

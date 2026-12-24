@@ -1148,7 +1148,7 @@ impl Client {
         let connect_req = match sso_id {
             Some(sso_id) => {
                 let (sso_code, sso_code_verifier, callback_url) =
-                    self.obtain_sso_code(sso_id).await?;
+                    self.obtain_sso_code(Some(sso_id)).await?;
 
                 ConnectTokenReq {
                     auth: ConnectTokenAuth::AuthCode(ConnectTokenAuthCode {
@@ -1259,9 +1259,10 @@ impl Client {
         }
     }
 
-    async fn obtain_sso_code(
+    // without an id, the web vault asks for it
+    pub async fn obtain_sso_code(
         &self,
-        sso_id: &str,
+        sso_id: Option<&str>,
     ) -> Result<(String, String, String)> {
         let state =
             rand::distr::Alphanumeric.sample_string(&mut rand::rng(), 64);
@@ -1285,6 +1286,9 @@ impl Client {
         let callback_url =
             "http://localhost:".to_string() + port.to_string().as_str();
 
+        let identifier = sso_id
+            .map(|id| format!("&identifier={}", urlencoding::encode(id)))
+            .unwrap_or_default();
         open::that(
             self.ui_url.clone()
                 + "/#/sso?clientId="
@@ -1297,8 +1301,7 @@ impl Client {
                 + state.as_str()
                 + "&codeChallenge="
                 + code_challenge.as_str()
-                + "&identifier="
-                + sso_id,
+                + identifier.as_str(),
         )
         .map_err(|e| Error::FailedToOpenWebBrowser { err: e })?;
         // TODO: probably it'd be better to display the URL in the console if the automatic

@@ -309,7 +309,7 @@ fn list_entries(
 }
 
 // folder ids and names as the server has them, so empty folders show up too
-pub(super) fn server_folders(
+fn server_folders(
     db: &mut rbw::db::Db,
 ) -> anyhow::Result<Vec<(String, String)>> {
     let folders = with_token(db, |access, refresh| {

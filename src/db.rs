@@ -289,7 +289,10 @@ impl Db {
 
 // readers (the agent, the TUI, other rbw processes) never see a partly
 // written file, and concurrent writers cannot interleave their bytes
-fn write_atomic(file: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+pub fn write_atomic(
+    file: &std::path::Path,
+    data: &[u8],
+) -> std::io::Result<()> {
     // unwrap is safe here because db files are always inside a directory
     let dir = file.parent().unwrap();
     std::fs::create_dir_all(dir)?;
