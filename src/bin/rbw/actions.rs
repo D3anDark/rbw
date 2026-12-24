@@ -105,6 +105,36 @@ pub fn decrypt(
     }
 }
 
+// one result per item, in the same order
+pub fn decrypt_many(
+    items: &[rbw::protocol::DecryptItem],
+) -> anyhow::Result<Vec<anyhow::Result<String>>> {
+    let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new(
+        get_environment(),
+        rbw::protocol::Action::DecryptMany {
+            items: items.to_vec(),
+        },
+    ))?;
+
+    let res = sock.recv()?;
+    match res {
+        rbw::protocol::Response::DecryptMany { plaintexts } => Ok(plaintexts
+            .into_iter()
+            .map(|res| {
+                res.map_err(|e| anyhow::anyhow!("failed to decrypt: {e}"))
+            })
+            .collect()),
+        // an older agent, started by another rbw after our version check. Its
+        // error repeats the whole request, so it is left out.
+        rbw::protocol::Response::Error { .. } => Err(anyhow::anyhow!(
+            "the running rbw-agent does not support batch decryption; \
+             run `rbw stop-agent` and try again"
+        )),
+        _ => Err(anyhow::anyhow!("unexpected message: {res:?}")),
+    }
+}
+
 pub fn encrypt(
     plaintext: &str,
     org_id: Option<&str>,
@@ -136,7 +166,7 @@ pub fn encrypt_with_key(
         }
         _ => return Err(anyhow::anyhow!("unexpected message: {res:?}")),
     };
-    // an agent from upstream rbw with the same version number ignores
+    // an agent from upstream rbw, started after our version check, ignores
     // entry_key and encrypts with the account key, which would corrupt the
     // entry; make sure the item key can read the result back
     if entry_key.is_some()
@@ -224,16 +254,23 @@ fn wait_for_exit(pid: rustix::process::Pid) {
 }
 
 fn get_environment() -> rbw::protocol::Environment {
-    let tty = std::env::var_os("RBW_TTY").or_else(|| {
-        rustix::termios::ttyname(std::io::stdin(), vec![])
-            .ok()
-            .map(|p| std::ffi::OsString::from_vec(p.as_bytes().to_vec()))
-    });
+    // once per process: ttyname on macOS stats its way through /dev, which
+    // takes longer than the rest of a request
+    static ENVIRONMENT: std::sync::LazyLock<rbw::protocol::Environment> =
+        std::sync::LazyLock::new(|| {
+            let tty = std::env::var_os("RBW_TTY").or_else(|| {
+                rustix::termios::ttyname(std::io::stdin(), vec![]).ok().map(
+                    |p| std::ffi::OsString::from_vec(p.as_bytes().to_vec()),
+                )
+            });
 
-    let env_vars = std::env::vars_os()
-        .filter(|(var_name, _)| {
-            (*rbw::protocol::ENVIRONMENT_VARIABLES_OS).contains(var_name)
-        })
-        .collect();
-    rbw::protocol::Environment::new(tty, env_vars)
+            let env_vars = std::env::vars_os()
+                .filter(|(var_name, _)| {
+                    (*rbw::protocol::ENVIRONMENT_VARIABLES_OS)
+                        .contains(var_name)
+                })
+                .collect();
+            rbw::protocol::Environment::new(tty, env_vars)
+        });
+    ENVIRONMENT.clone()
 }

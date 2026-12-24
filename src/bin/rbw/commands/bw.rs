@@ -11,8 +11,8 @@ use std::io::{IsTerminal as _, Write as _};
 use anyhow::Context as _;
 
 use super::{
-    decrypt_cipher, generate_totp, load_db, matches_url, DecryptedCipher,
-    DecryptedData,
+    decrypt_all, decrypt_cipher, decrypt_full_cipher, generate_totp, load_db,
+    matches_url, DecryptedCipher, DecryptedData,
 };
 
 const USAGE: &str = "Usage: bw <command> [options]
@@ -392,8 +392,11 @@ fn search(
     keep: impl Fn(&rbw::db::Entry, &DecryptedCipher) -> bool,
 ) -> anyhow::Result<Vec<(rbw::db::Entry, DecryptedCipher)>> {
     let mut found = vec![];
-    for entry in &db.entries {
-        let cipher = decrypt_cipher(entry)?;
+    for (entry, cipher) in db
+        .entries
+        .iter()
+        .zip(decrypt_all(&db.entries, decrypt_full_cipher)?)
+    {
         if keep(entry, &cipher) {
             found.push((entry.clone(), cipher));
         }

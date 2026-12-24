@@ -1,5 +1,9 @@
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
+// raise when Action or Response changes between two releases, so that an agent
+// built from main before the change is replaced too
+const REVISION: u32 = 1;
+
 pub const VERSION: u32 = {
     const fn unwrap(res: &Result<u32, std::num::ParseIntError>) -> u32 {
         match res {
@@ -12,9 +16,10 @@ pub const VERSION: u32 = {
     let minor = env!("CARGO_PKG_VERSION_MINOR");
     let patch = env!("CARGO_PKG_VERSION_PATCH");
 
-    unwrap(&u32::from_str_radix(major, 10)) * 1_000_000
-        + unwrap(&u32::from_str_radix(minor, 10)) * 1_000
-        + unwrap(&u32::from_str_radix(patch, 10))
+    unwrap(&u32::from_str_radix(major, 10)) * 10_000_000
+        + unwrap(&u32::from_str_radix(minor, 10)) * 10_000
+        + unwrap(&u32::from_str_radix(patch, 10)) * 10
+        + REVISION
 };
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
@@ -179,6 +184,9 @@ pub enum Action {
         entry_key: Option<String>,
         org_id: Option<String>,
     },
+    DecryptMany {
+        items: Vec<DecryptItem>,
+    },
     Encrypt {
         plaintext: String,
         #[serde(default)]
@@ -192,12 +200,30 @@ pub enum Action {
     Version,
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct DecryptItem {
+    pub cipherstring: String,
+    pub entry_key: Option<String>,
+    pub org_id: Option<String>,
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 #[serde(tag = "type")]
 pub enum Response {
     Ack,
-    Error { error: String },
-    Decrypt { plaintext: String },
-    Encrypt { cipherstring: String },
-    Version { version: u32 },
+    Error {
+        error: String,
+    },
+    Decrypt {
+        plaintext: String,
+    },
+    DecryptMany {
+        plaintexts: Vec<Result<String, String>>,
+    },
+    Encrypt {
+        cipherstring: String,
+    },
+    Version {
+        version: u32,
+    },
 }

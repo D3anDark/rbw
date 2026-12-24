@@ -607,6 +607,7 @@ async fn decrypt_cipher(
     cipherstring: &str,
     entry_key: Option<&str>,
     org_id: Option<&str>,
+    last_entry_key: &mut Option<(String, rbw::locked::Keys)>,
 ) -> anyhow::Result<String> {
     let mut state = state.lock().await;
     if !state.master_password_reprompt_initialized() {
@@ -618,18 +619,9 @@ async fn decrypt_cipher(
             "failed to find decryption keys in in-memory state"
         ));
     };
-    let entry_key = if let Some(entry_key) = entry_key {
-        let key_cipherstring =
-            rbw::cipherstring::CipherString::new(entry_key)
-                .context("failed to parse individual item encryption key")?;
-        Some(rbw::locked::Keys::new(
-            key_cipherstring.decrypt_locked_symmetric(keys).context(
-                "failed to decrypt individual item encryption key",
-            )?,
-        ))
-    } else {
-        None
-    };
+    let entry_key = entry_key
+        .map(|entry_key| decrypt_entry_key(entry_key, keys, last_entry_key))
+        .transpose()?;
 
     let mut sha256 = sha2::Sha256::new();
     sha256.update(cipherstring);
@@ -717,12 +709,34 @@ async fn decrypt_cipher(
         .context("failed to parse encrypted secret")?;
     let plaintext = String::from_utf8(
         cipherstring
-            .decrypt_symmetric(keys, entry_key.as_ref())
+            .decrypt_symmetric(keys, entry_key)
             .context("failed to decrypt encrypted secret")?,
     )
     .context("failed to parse decrypted secret")?;
 
     Ok(plaintext)
+}
+
+// `last` keeps the key decrypted last with its cipherstring, so that the
+// fields of one entry decrypt their key once
+fn decrypt_entry_key<'a>(
+    entry_key: &str,
+    keys: &rbw::locked::Keys,
+    last: &'a mut Option<(String, rbw::locked::Keys)>,
+) -> anyhow::Result<&'a rbw::locked::Keys> {
+    if last.as_ref().is_none_or(|(s, _)| s != entry_key) {
+        let key_cipherstring =
+            rbw::cipherstring::CipherString::new(entry_key)
+                .context("failed to parse individual item encryption key")?;
+        let entry_keys = rbw::locked::Keys::new(
+            key_cipherstring.decrypt_locked_symmetric(keys).context(
+                "failed to decrypt individual item encryption key",
+            )?,
+        );
+        *last = Some((entry_key.to_string(), entry_keys));
+    }
+    // unwrap is safe here because it is set above if it wasn't already
+    Ok(&last.as_ref().unwrap().1)
 }
 
 pub async fn decrypt(
@@ -733,12 +747,44 @@ pub async fn decrypt(
     entry_key: Option<&str>,
     org_id: Option<&str>,
 ) -> anyhow::Result<()> {
-    let plaintext =
-        decrypt_cipher(state, environment, cipherstring, entry_key, org_id)
-            .await?;
+    let plaintext = decrypt_cipher(
+        state,
+        environment,
+        cipherstring,
+        entry_key,
+        org_id,
+        &mut None,
+    )
+    .await?;
     respond_decrypt(sock, plaintext).await?;
 
     Ok(())
+}
+
+pub async fn decrypt_many(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+    items: &[rbw::protocol::DecryptItem],
+) -> anyhow::Result<()> {
+    let mut plaintexts = Vec::with_capacity(items.len());
+    let mut last_entry_key = None;
+    for item in items {
+        let plaintext = decrypt_cipher(
+            state.clone(),
+            environment,
+            &item.cipherstring,
+            item.entry_key.as_deref(),
+            item.org_id.as_deref(),
+            &mut last_entry_key,
+        )
+        .await
+        .map_err(|e| format!("{e:#}"))
+        .inspect_err(|e| log::warn!("{e}"));
+        plaintexts.push(plaintext);
+    }
+    sock.send(&rbw::protocol::Response::DecryptMany { plaintexts })
+        .await
 }
 
 pub async fn encrypt(
@@ -1143,6 +1189,7 @@ pub async fn get_ssh_public_keys(
                 encrypted,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                &mut None,
             )
             .await?;
 
@@ -1184,6 +1231,7 @@ pub async fn find_ssh_private_key(
                 public_key_enc,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                &mut None,
             )
             .await?;
             let public_key_bytes =
@@ -1205,6 +1253,7 @@ pub async fn find_ssh_private_key(
                     private_key_enc,
                     entry.key.as_deref(),
                     entry.org_id.as_deref(),
+                    &mut None,
                 )
                 .await?;
 
@@ -1217,4 +1266,34 @@ pub async fn find_ssh_private_key(
     }
 
     Err(anyhow::anyhow!("No matching private key found"))
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_decrypt_entry_key() {
+        let keys = |byte| {
+            let mut bytes = rbw::locked::Vec::new();
+            bytes.extend(std::iter::repeat_n(byte, 64));
+            rbw::locked::Keys::new(bytes)
+        };
+        let account = keys(0);
+        let [a, b] = [1, 2].map(|byte| {
+            rbw::cipherstring::CipherString::encrypt_symmetric(
+                &account,
+                keys(byte).as_bytes(),
+            )
+            .unwrap()
+            .to_string()
+        });
+
+        let mut last = None;
+        for (entry_key, byte) in [(&a, 1), (&a, 1), (&b, 2), (&a, 1)] {
+            let decrypted =
+                decrypt_entry_key(entry_key, &account, &mut last).unwrap();
+            assert_eq!(decrypted.as_bytes(), [byte; 64]);
+        }
+    }
 }

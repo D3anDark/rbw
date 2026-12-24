@@ -10,6 +10,10 @@
 
 ### Changed
 
+* Commands that read the whole vault (`rbw list`, `search`, `get`, `tui`,
+  `mcp`, `rbw bw` and shell completion) decrypt it with one request to the
+  agent instead of one request per field. With 1000 entries, `rbw get <name>`
+  takes about 20 ms instead of 3 s on macOS and 0.4 s on Linux.
 * On ARM, SHA-256 and AES use the CPU's own instructions. Unlocking an account
   that uses PBKDF2 is two to four times faster there.
 

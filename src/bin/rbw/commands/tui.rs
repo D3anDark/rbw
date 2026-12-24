@@ -22,7 +22,7 @@ use ratatui::{
 
 use self::form::{Form, Kind};
 use super::{
-    decrypt_cipher, decrypt_list_cipher, generate_totp, load_db,
+    decrypt_all, decrypt_cipher, decrypt_list_cipher, generate_totp, load_db,
     parse_totp_secret, DecryptedCipher, DecryptedData, ListField,
 };
 
@@ -217,33 +217,28 @@ impl App {
             ListField::Uri,
             ListField::EntryType,
         ];
-        let mut items = self
-            .db
-            .entries
-            .iter()
-            .map(|entry| {
-                let c = decrypt_list_cipher(entry, &fields)?;
-                let name = c.name.unwrap_or_default();
-                let user = c.user.unwrap_or_default();
-                let mut haystack = format!("{name}\n{user}");
-                if let Some(folder) = &c.folder {
-                    haystack.push('\n');
-                    haystack.push_str(folder);
-                }
-                for uri in c.uris.iter().flatten() {
-                    haystack.push('\n');
-                    haystack.push_str(uri);
-                }
-                Ok(Item {
-                    id: c.id,
-                    haystack: haystack.to_lowercase(),
-                    name,
-                    user,
-                    folder: c.folder,
-                    kind: c.entry_type.unwrap_or_default(),
-                })
+        let mut items = decrypt_all(&self.db.entries, |entry, decrypt| {
+            let c = decrypt_list_cipher(entry, &fields, decrypt)?;
+            let name = c.name.unwrap_or_default();
+            let user = c.user.unwrap_or_default();
+            let mut haystack = format!("{name}\n{user}");
+            if let Some(folder) = &c.folder {
+                haystack.push('\n');
+                haystack.push_str(folder);
+            }
+            for uri in c.uris.iter().flatten() {
+                haystack.push('\n');
+                haystack.push_str(uri);
+            }
+            Ok(Item {
+                id: c.id,
+                haystack: haystack.to_lowercase(),
+                name,
+                user,
+                folder: c.folder,
+                kind: c.entry_type.unwrap_or_default(),
             })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        })?;
         items.sort_unstable_by(|a, b| {
             (a.name.to_lowercase(), &a.user)
                 .cmp(&(b.name.to_lowercase(), &b.user))

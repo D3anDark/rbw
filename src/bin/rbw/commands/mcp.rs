@@ -9,7 +9,7 @@ use anyhow::Context as _;
 use serde_json::{json, Value};
 
 use super::{
-    decrypt_cipher, decrypt_list_cipher, ensure_agent, load_db,
+    decrypt_all, decrypt_cipher, decrypt_list_cipher, ensure_agent, load_db,
     resolve_folder, save_db, DecryptedData, ListField,
 };
 
@@ -276,8 +276,9 @@ fn list_entries(
         .map(str::to_lowercase)
         .collect();
     let mut entries = Vec::new();
-    for entry in &db.entries {
-        let c = decrypt_list_cipher(entry, &fields)?;
+    for c in decrypt_all(&db.entries, |entry, decrypt| {
+        decrypt_list_cipher(entry, &fields, decrypt)
+    })? {
         if let Some(folder) = folder {
             if c.folder.as_deref().unwrap_or("") != folder {
                 continue;
@@ -314,12 +315,9 @@ pub(super) fn server_folders(
     let folders = with_token(db, |access, refresh| {
         rbw::actions::list_folders(access, refresh)
     })?;
-    folders
-        .into_iter()
-        .map(|(id, name)| {
-            Ok((id, crate::actions::decrypt(&name, None, None)?))
-        })
-        .collect()
+    decrypt_all(&folders, |(id, name), decrypt| {
+        Ok((id.clone(), decrypt(name, None)?))
+    })
 }
 
 fn find_folder(db: &mut rbw::db::Db, name: &str) -> anyhow::Result<String> {
