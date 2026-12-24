@@ -1,15 +1,16 @@
 # Changelog
 
-## [Unreleased]
+## [1.18.0] - 2026-12-24
 
 ### Changed
 
-* `rbw bw` now stands in for the official CLI completely enough for programs
-  that call `bw`, such as the Bitwarden extension for Raycast: `create`,
-  `edit`, `restore`, `archive`, `move`, `export`, `send`, `receive`,
-  attachments, collections, organizations, `login --apikey`, `login --sso`,
-  `import`, `serve`, `confirm`, `report`, `--response` and all item fields.
-  See [docs/bw.md](docs/bw.md).
+* `rbw bw` now has every command of the official CLI except
+  `device-approval`, with the same JSON, messages and exit codes, for programs
+  that call `bw`, such as the Bitwarden extension for Raycast. New are
+  `create`, `edit`, `restore`, `archive`, `move`, `import`, `export`, `send`,
+  `receive`, `serve`, `confirm`, `report`, attachments, collections,
+  organizations, `login --apikey`, `login --sso`, `--response` and all item
+  fields. See [docs/bw.md](docs/bw.md).
 * **Breaking:** for that, `rbw bw` has its own login and session key, as the
   official CLI has. Run `rbw bw login` once, and pass the key that
   `rbw bw unlock --raw` prints in `BW_SESSION`. It no longer uses the login,

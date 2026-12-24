@@ -1,6 +1,6 @@
 [package]
 name = "rbw"
-version = "1.17.0"
+version = "1.18.0"
 authors = ["Jesse Luehrs <doy@tozt.net>", "D3anDark <d3andark@proton.me>"]
 edition = "2021"
 rust-version = "1.89.0"
