@@ -8,6 +8,11 @@
   macOS builds also run it in the background once a day;
   `RBW_DISABLE_AUTOUPDATER=1` turns that off.
 
+### Changed
+
+* On ARM, SHA-256 and AES use the CPU's own instructions. Unlocking an account
+  that uses PBKDF2 is two to four times faster there.
+
 ### Fixed
 
 * An agent left running by an older version was kept when the version numbers

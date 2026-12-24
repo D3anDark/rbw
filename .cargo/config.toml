@@ -1,0 +1,3 @@
+# aes 0.8 uses the ARMv8 AES instructions only with this flag
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["--cfg", "aes_armv8"]

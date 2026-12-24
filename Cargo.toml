@@ -89,6 +89,10 @@ arboard = { version = "3.6.1", default-features = false, features = [
 ], optional = true }
 ratatui = "0.30.2"
 
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+# without this feature sha2 ignores the ARMv8 SHA instructions
+sha2 = { version = "0.10.9", features = ["asm"] }
+
 [features]
 default = ["clipboard"]
 clipboard = ["arboard"]
