@@ -547,22 +547,29 @@ impl App {
             return Ok(());
         };
         Self::ensure_unlocked(terminal)?;
+        let known: std::collections::HashSet<String> =
+            self.db.entries.iter().map(|e| e.id.clone()).collect();
         form.save(&mut self.db)?;
         let (id, name) = (form.id.clone(), form.name().to_string());
         self.form = None;
         self.db = load_db()?;
-        // a new entry has no id yet, find it by name
+        // a new entry has no id yet, find it by name among the entries that
+        // were not there before
         let id = id.or_else(|| {
-            self.db.entries.iter().find_map(|e| {
-                (crate::actions::decrypt(
-                    &e.name,
-                    e.key.as_deref(),
-                    e.org_id.as_deref(),
-                )
-                .ok()?
-                    == name)
-                    .then(|| e.id.clone())
-            })
+            self.db
+                .entries
+                .iter()
+                .filter(|e| !known.contains(&e.id))
+                .find_map(|e| {
+                    (crate::actions::decrypt(
+                        &e.name,
+                        e.key.as_deref(),
+                        e.org_id.as_deref(),
+                    )
+                    .ok()?
+                        == name)
+                        .then(|| e.id.clone())
+                })
         });
         self.query.clear();
         self.folder_state.select(Some(0));

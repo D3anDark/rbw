@@ -12,6 +12,7 @@
 
 * An agent left running by an older version was kept when the version numbers
   added up to the same sum, as in 1.16.1 and 1.17.0. It is now replaced.
+* `rbw tui` opened an older entry with the same name after you saved a new one.
 
 ## [1.16.0] - 2026-12-12
 
