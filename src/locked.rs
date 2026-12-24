@@ -1,25 +1,32 @@
 use zeroize::Zeroize as _;
 
-const LEN: usize = 4096;
+// one 4 KiB page, less the u32 length that ArrayVec keeps in front
+const LEN: usize = 4092;
 
 static REGION_LOCK_WORKS: std::sync::OnceLock<bool> =
     std::sync::OnceLock::new();
 
+// one page per secret, because on Linux one munlock unlocks the page for all.
+// shortcut: ARM kernels with 64 KiB pages still share, raise 16384 for those
+#[repr(align(4096))]
+#[cfg_attr(target_arch = "aarch64", repr(align(16384)))]
+struct Page(arrayvec::ArrayVec<u8, LEN>);
+
 pub struct Vec {
     // dropped before data: musl unmaps freed memory, and unlocking it then fails
     _lock: Option<region::LockGuard>,
-    data: Box<arrayvec::ArrayVec<u8, LEN>>,
+    data: Box<Page>,
 }
 
 impl Default for Vec {
     fn default() -> Self {
-        let data = Box::new(arrayvec::ArrayVec::<_, LEN>::new());
+        let data = Box::new(Page(arrayvec::ArrayVec::new()));
         let lock = match REGION_LOCK_WORKS.get() {
-            Some(true) => {
-                Some(region::lock(data.as_ptr(), data.capacity()).unwrap())
-            }
+            Some(true) => Some(
+                region::lock(data.0.as_ptr(), data.0.capacity()).unwrap(),
+            ),
             Some(false) => None,
-            None => match region::lock(data.as_ptr(), data.capacity()) {
+            None => match region::lock(data.0.as_ptr(), data.0.capacity()) {
                 Ok(lock) => {
                     let _ = REGION_LOCK_WORKS.set(true);
                     Some(lock)
@@ -42,31 +49,31 @@ impl Vec {
     }
 
     pub fn data(&self) -> &[u8] {
-        self.data.as_slice()
+        self.data.0.as_slice()
     }
 
     pub fn data_mut(&mut self) -> &mut [u8] {
-        self.data.as_mut_slice()
+        self.data.0.as_mut_slice()
     }
 
     pub fn zero(&mut self) {
         self.truncate(0);
-        self.data.extend(std::iter::repeat_n(0, LEN));
+        self.data.0.extend(std::iter::repeat_n(0, LEN));
     }
 
     pub fn extend(&mut self, it: impl Iterator<Item = u8>) {
-        self.data.extend(it);
+        self.data.0.extend(it);
     }
 
     pub fn truncate(&mut self, len: usize) {
-        self.data.truncate(len);
+        self.data.0.truncate(len);
     }
 }
 
 impl Drop for Vec {
     fn drop(&mut self) {
         self.zero();
-        self.data.as_mut().zeroize();
+        self.data.0.zeroize();
     }
 }
 
@@ -166,5 +173,24 @@ impl ApiKey {
 
     pub fn client_secret(&self) -> &[u8] {
         self.client_secret.password()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_one_page_per_secret() {
+        let mut secrets = [(); 8].map(|()| Vec::new());
+        let mut pages = std::collections::HashSet::new();
+        for secret in &mut secrets {
+            secret.zero();
+            let bytes = secret.data();
+            let first = region::page::floor(&raw const bytes[0]);
+            let last = region::page::floor(&raw const bytes[LEN - 1]);
+            assert_eq!(first, last);
+            assert!(pages.insert(first), "two secrets on one page");
+        }
     }
 }

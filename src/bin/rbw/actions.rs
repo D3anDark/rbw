@@ -2,6 +2,9 @@ use std::{io::Read as _, os::unix::ffi::OsStringExt as _};
 
 use anyhow::Context as _;
 
+// a healthy agent exits at once, so one that takes longer is stuck
+const EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub fn register() -> anyhow::Result<()> {
     simple_action(rbw::protocol::Action::Register)
 }
@@ -55,9 +58,9 @@ pub fn lock() -> anyhow::Result<()> {
 pub fn quit() -> anyhow::Result<()> {
     match crate::sock::Sock::connect() {
         Ok(mut sock) => {
-            let pidfile = rbw::dirs::pid_file();
+            let mut pidfile = std::fs::File::open(rbw::dirs::pid_file())?;
             let mut pid = String::new();
-            std::fs::File::open(pidfile)?.read_to_string(&mut pid)?;
+            pidfile.read_to_string(&mut pid)?;
             let Some(pid) =
                 rustix::process::Pid::from_raw(pid.trim_end().parse()?)
             else {
@@ -67,7 +70,7 @@ pub fn quit() -> anyhow::Result<()> {
                 get_environment(),
                 rbw::protocol::Action::Quit,
             ))?;
-            wait_for_exit(pid);
+            wait_for_exit(pid, &pidfile, EXIT_TIMEOUT);
             Ok(())
         }
         Err(e) => match e.kind() {
@@ -231,23 +234,34 @@ fn connect() -> anyhow::Result<crate::sock::Sock> {
     })
 }
 
-fn wait_for_exit(pid: rustix::process::Pid) {
-    // the agent holds a lock on its pid file until it exits. An exited agent
-    // that nobody reaps (an init that never calls wait, as in containers)
-    // still answers kill(0), but its lock is gone.
-    let pidfile = std::fs::File::open(rbw::dirs::pid_file()).ok();
+// kills the agent if it is still there after `limit`
+fn wait_for_exit(
+    pid: rustix::process::Pid,
+    pidfile: &std::fs::File,
+    limit: std::time::Duration,
+) {
+    let start = std::time::Instant::now();
     loop {
         if rustix::process::test_kill_process(pid).is_err() {
             break;
         }
-        if pidfile.as_ref().is_some_and(|pidfile| {
-            rustix::fs::flock(
-                pidfile,
-                rustix::fs::FlockOperation::NonBlockingLockExclusive,
-            )
-            .is_ok()
-        }) {
+        // the agent holds a lock on its pid file until it exits. An exited
+        // agent that nobody reaps (an init that never calls wait, as in
+        // containers) still answers kill(0), but its lock is gone.
+        if rustix::fs::flock(
+            pidfile,
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        )
+        .is_ok()
+        {
             break;
+        }
+        if start.elapsed() > limit {
+            // an error means it has just exited, which the next pass sees
+            let _ = rustix::process::kill_process(
+                pid,
+                rustix::process::Signal::KILL,
+            );
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -273,4 +287,33 @@ fn get_environment() -> rbw::protocol::Environment {
             rbw::protocol::Environment::new(tty, env_vars)
         });
     ENVIRONMENT.clone()
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    #[test]
+    fn test_wait_for_exit_kills_a_hung_agent() {
+        let locked = tempfile::NamedTempFile::new().unwrap();
+        rustix::fs::flock(
+            &locked,
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        )
+        .unwrap();
+        let mut agent = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = rustix::process::Pid::from_child(&agent);
+        let pidfile = locked.reopen().unwrap();
+        let waiting = std::thread::spawn(move || {
+            wait_for_exit(pid, &pidfile, std::time::Duration::ZERO);
+        });
+        // reaped here, as init does with the real agent
+        let status = agent.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        waiting.join().unwrap();
+    }
 }

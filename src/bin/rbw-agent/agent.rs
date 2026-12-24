@@ -10,6 +10,8 @@ const MAX_BACKOFF: std::time::Duration =
 pub struct Agent {
     timer_r: tokio::sync::mpsc::UnboundedReceiver<()>,
     sync_timer_r: tokio::sync::mpsc::UnboundedReceiver<()>,
+    message_r:
+        tokio::sync::mpsc::UnboundedReceiver<crate::notifications::Message>,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
 }
 
@@ -17,11 +19,15 @@ impl Agent {
     pub fn new(
         timer_r: tokio::sync::mpsc::UnboundedReceiver<()>,
         sync_timer_r: tokio::sync::mpsc::UnboundedReceiver<()>,
+        message_r: tokio::sync::mpsc::UnboundedReceiver<
+            crate::notifications::Message,
+        >,
         state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     ) -> Self {
         Self {
             timer_r,
             sync_timer_r,
+            message_r,
             state,
         }
     }
@@ -38,16 +44,9 @@ impl Agent {
             Watch,
         }
 
-        let notifications = self
-            .state
-            .lock()
-            .await
-            .notifications_handler
-            .get_channel()
-            .await;
         let notifications =
             tokio_stream::wrappers::UnboundedReceiverStream::new(
-                notifications,
+                self.message_r,
             )
             .map(|message| match message {
                 crate::notifications::Message::Logout => Event::Logout,

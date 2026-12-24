@@ -25,12 +25,11 @@ pub struct State {
     pub last_environment: rbw::protocol::Environment,
 
     #[cfg(feature = "clipboard")]
-    pub clipboard: Option<arboard::Clipboard>,
-    #[cfg(feature = "clipboard")]
     pub clipboard_timeout: std::time::Duration,
-    // pending task that clears the clipboard, at most one at a time
+    // pending tasks that clear the clipboard, by the hash of the copied text
     #[cfg(feature = "clipboard")]
-    pub clipboard_clear: Option<tokio::task::JoinHandle<()>>,
+    pub clipboard_clear:
+        std::collections::HashMap<[u8; 32], tokio::task::JoinHandle<()>>,
 }
 
 impl State {

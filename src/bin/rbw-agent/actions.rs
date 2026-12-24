@@ -363,9 +363,7 @@ async fn login_success(
     match res {
         Ok((keys, org_keys)) => {
             remember_or_forget_key(&keys);
-            let mut state = state.lock().await;
-            state.priv_key = Some(keys);
-            state.org_keys = Some(org_keys);
+            unlock_success(state, keys, org_keys, &db.entries).await?;
         }
         Err(e) => return Err(e).context("failed to unlock database"),
     }
@@ -443,7 +441,8 @@ async fn unlock_state(
             ) {
                 Ok((keys, org_keys)) => {
                     remember_or_forget_key(&keys);
-                    unlock_success(state, keys, org_keys).await?;
+                    unlock_success(state, keys, org_keys, &db.entries)
+                        .await?;
                     break;
                 }
                 Err(rbw::error::Error::IncorrectPassword { message }) => {
@@ -479,10 +478,17 @@ async fn unlock_success(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     keys: rbw::locked::Keys,
     org_keys: std::collections::HashMap<String, rbw::locked::Keys>,
+    entries: &[rbw::db::Entry],
 ) -> anyhow::Result<()> {
     let mut state = state.lock().await;
+    // after a sync this is already set, from newer entries
+    if !state.master_password_reprompt_initialized() {
+        state.set_master_password_reprompt(entries);
+    }
     state.priv_key = Some(keys);
     state.org_keys = Some(org_keys);
+    // here, because a client that is gone fails before its request sets it
+    state.set_timeout();
     Ok(())
 }
 
@@ -528,6 +534,7 @@ static SYNC_PENDING: std::sync::atomic::AtomicBool =
 
 // coalesces bursts of change notifications (moving 50 entries sends 50) into
 // at most one running and one queued sync
+#[allow(clippy::await_holding_invalid_type)] // SYNC_LOCK, not the state
 pub fn request_sync(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
 ) {
@@ -548,6 +555,7 @@ pub fn request_sync(
     });
 }
 
+#[allow(clippy::await_holding_invalid_type)] // SYNC_LOCK, not the state
 pub async fn sync(
     sock: Option<&mut crate::sock::Sock>,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
@@ -609,27 +617,21 @@ async fn decrypt_cipher(
     org_id: Option<&str>,
     last_entry_key: &mut Option<(String, rbw::locked::Keys)>,
 ) -> anyhow::Result<String> {
-    let mut state = state.lock().await;
-    if !state.master_password_reprompt_initialized() {
-        let db = load_db().await?;
-        state.set_master_password_reprompt(&db.entries);
-    }
-    let Some(keys) = state.key(org_id) else {
-        return Err(anyhow::anyhow!(
-            "failed to find decryption keys in in-memory state"
-        ));
-    };
-    let entry_key = entry_key
-        .map(|entry_key| decrypt_entry_key(entry_key, keys, last_entry_key))
-        .transpose()?;
-
     let mut sha256 = sha2::Sha256::new();
     sha256.update(cipherstring);
     let master_password_reprompt: [u8; 32] = sha256.finalize().into();
-    if state
-        .master_password_reprompt
-        .contains(&master_password_reprompt)
-    {
+    let needs_reprompt = {
+        let state = state.lock().await;
+        // a locked agent fails here: an unlock right after this check must
+        // not let a protected entry through without the prompt
+        state
+            .key(org_id)
+            .context("failed to find decryption keys in in-memory state")?;
+        state
+            .master_password_reprompt
+            .contains(&master_password_reprompt)
+    };
+    if needs_reprompt {
         let db = load_db().await?;
 
         let Some(kdf) = db.kdf else {
@@ -688,7 +690,15 @@ async fn decrypt_cipher(
                 &protected_private_key,
                 &db.protected_org_keys,
             ) {
-                Ok(_) => {
+                Ok((keys, org_keys)) => {
+                    // the agent may have locked during the prompt
+                    unlock_success(
+                        state.clone(),
+                        keys,
+                        org_keys,
+                        &db.entries,
+                    )
+                    .await?;
                     break;
                 }
                 Err(rbw::error::Error::IncorrectPassword { message }) => {
@@ -705,6 +715,15 @@ async fn decrypt_cipher(
         }
     }
 
+    let state = state.lock().await;
+    let Some(keys) = state.key(org_id) else {
+        return Err(anyhow::anyhow!(
+            "failed to find decryption keys in in-memory state"
+        ));
+    };
+    let entry_key = entry_key
+        .map(|entry_key| decrypt_entry_key(entry_key, keys, last_entry_key))
+        .transpose()?;
     let cipherstring = rbw::cipherstring::CipherString::new(cipherstring)
         .context("failed to parse encrypted secret")?;
     let plaintext = String::from_utf8(
@@ -794,30 +813,25 @@ pub async fn encrypt(
     entry_key: Option<&str>,
     org_id: Option<&str>,
 ) -> anyhow::Result<()> {
-    let state = state.lock().await;
-    let Some(keys) = state.key(org_id) else {
-        return Err(anyhow::anyhow!(
-            "failed to find encryption keys in in-memory state"
-        ));
+    let cipherstring = {
+        let state = state.lock().await;
+        let Some(keys) = state.key(org_id) else {
+            return Err(anyhow::anyhow!(
+                "failed to find encryption keys in in-memory state"
+            ));
+        };
+        let mut decrypted_key = None;
+        let entry_key = entry_key
+            .map(|entry_key| {
+                decrypt_entry_key(entry_key, keys, &mut decrypted_key)
+            })
+            .transpose()?;
+        rbw::cipherstring::CipherString::encrypt_symmetric(
+            entry_key.unwrap_or(keys),
+            plaintext.as_bytes(),
+        )
+        .context("failed to encrypt plaintext secret")?
     };
-    let entry_key = entry_key
-        .map(|entry_key| {
-            let key_cipherstring = rbw::cipherstring::CipherString::new(
-                entry_key,
-            )
-            .context("failed to parse individual item encryption key")?;
-            anyhow::Ok(rbw::locked::Keys::new(
-                key_cipherstring.decrypt_locked_symmetric(keys).context(
-                    "failed to decrypt individual item encryption key",
-                )?,
-            ))
-        })
-        .transpose()?;
-    let cipherstring = rbw::cipherstring::CipherString::encrypt_symmetric(
-        entry_key.as_ref().unwrap_or(keys),
-        plaintext.as_bytes(),
-    )
-    .context("failed to encrypt plaintext secret")?;
 
     respond_encrypt(sock, cipherstring.to_string()).await?;
 
@@ -830,46 +844,59 @@ pub async fn clipboard_store(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     text: &str,
 ) -> anyhow::Result<()> {
-    let mut guard = state.lock().await;
-    let Some(clipboard) = &mut guard.clipboard else {
-        return Err(anyhow::anyhow!(
+    // keep only a hash, so the secret does not stay in memory
+    let copied: [u8; 32] = sha2::Sha256::digest(text).into();
+    let text = text.to_string();
+    // these calls wait for the display server, which may never answer
+    let clipboard = tokio::task::spawn_blocking(move || {
+        let mut clipboard = arboard::Clipboard::new().context(
             "no clipboard available (the agent was started outside a \
-             graphical session)"
-        ));
-    };
-    clipboard.set_text(text).map_err(|e| {
-        anyhow::anyhow!("couldn't store value to clipboard: {e}")
-    })?;
+             graphical session)",
+        )?;
+        clipboard
+            .set_text(text)
+            .context("couldn't store value to clipboard")?;
+        anyhow::Ok(clipboard)
+    })
+    .await??;
 
-    if let Some(pending) = guard.clipboard_clear.take() {
-        pending.abort();
-    }
-    let timeout = guard.clipboard_timeout;
-    if !timeout.is_zero() {
-        // keep only a hash, so the secret does not stay in memory
-        let copied: [u8; 32] = sha2::Sha256::digest(text).into();
-        let state = state.clone();
-        guard.clipboard_clear = Some(tokio::spawn(async move {
-            tokio::time::sleep(timeout).await;
-            let mut state = state.lock().await;
-            state.clipboard_clear = None;
-            if let Some(clipboard) = &mut state.clipboard {
-                // leave the clipboard alone if the user copied something else
-                let current = clipboard.get_text().unwrap_or_default();
-                let current: [u8; 32] = sha2::Sha256::digest(current).into();
-                if current == copied {
-                    if let Err(e) = clipboard.clear() {
-                        log::warn!("couldn't clear clipboard: {e}");
-                    }
-                }
+    let timeout = state.lock().await.clipboard_timeout;
+    if timeout.is_zero() {
+        // on X11 the text is gone once the last Clipboard is dropped
+        std::mem::forget(clipboard);
+    } else {
+        let clear = tokio::spawn({
+            let state = state.clone();
+            async move {
+                tokio::time::sleep(timeout).await;
+                state.lock().await.clipboard_clear.remove(&copied);
+                tokio::task::spawn_blocking(move || {
+                    clear_clipboard(clipboard, copied);
+                });
             }
-        }));
+        });
+        let pending =
+            state.lock().await.clipboard_clear.insert(copied, clear);
+        if let Some(pending) = pending {
+            pending.abort();
+        }
     }
-    drop(guard);
 
     respond_ack(sock).await?;
 
     Ok(())
+}
+
+#[cfg(feature = "clipboard")]
+fn clear_clipboard(mut clipboard: arboard::Clipboard, copied: [u8; 32]) {
+    // leave the clipboard alone if the user copied something else
+    let current = clipboard.get_text().unwrap_or_default();
+    let current: [u8; 32] = sha2::Sha256::digest(current).into();
+    if current == copied {
+        if let Err(e) = clipboard.clear() {
+            log::warn!("couldn't clear clipboard: {e}");
+        }
+    }
 }
 
 #[cfg(not(feature = "clipboard"))]
@@ -1000,6 +1027,7 @@ fn remember_or_forget_key(keys: &rbw::locked::Keys) {
 
 // with lock_timeout = 0, unlocks with the key remembered in the system
 // keyring; false when there is none or it no longer works
+#[allow(clippy::await_holding_invalid_type)] // LOOKUP_LOCK, not the state
 pub async fn unlock_remembered(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
 ) -> bool {
@@ -1057,7 +1085,9 @@ pub async fn unlock_remembered(
         &db.protected_org_keys,
     ) {
         Ok((keys, org_keys)) => {
-            unlock_success(state, keys, org_keys).await.is_ok()
+            unlock_success(state, keys, org_keys, &db.entries)
+                .await
+                .is_ok()
         }
         Err(e) => {
             // the password changed or the key was rotated
@@ -1080,6 +1110,7 @@ async fn config_email() -> anyhow::Result<String> {
 
 // the server ended this session (password change, deauthorized sessions):
 // its tokens and a remembered key are dead, so the next command logs in again
+#[allow(clippy::await_holding_invalid_type)] // SYNC_LOCK, not the state
 pub async fn logged_out() {
     forget_key().await;
     let _guard = SYNC_LOCK.lock().await;
@@ -1155,13 +1186,13 @@ pub async fn subscribe_to_notifications(
     let websocket_url =
         format!("{notifications_url}/hub?access_token={access_token}");
 
-    let mut state = state.lock().await;
     state
-        .notifications_handler
-        .connect(websocket_url)
+        .lock()
         .await
-        .err()
-        .map_or_else(|| Ok(()), |err| Err(anyhow::anyhow!(err.to_string())))
+        .notifications_handler
+        .connect(&websocket_url)?;
+
+    Ok(())
 }
 
 pub async fn get_ssh_public_keys(
@@ -1272,13 +1303,73 @@ pub async fn find_ssh_private_key(
 mod test {
     use super::*;
 
+    fn keys(byte: u8) -> rbw::locked::Keys {
+        let mut bytes = rbw::locked::Vec::new();
+        bytes.extend(std::iter::repeat_n(byte, 64));
+        rbw::locked::Keys::new(bytes)
+    }
+
+    #[tokio::test]
+    async fn test_unlock_does_not_skip_reprompt() {
+        let secret = rbw::cipherstring::CipherString::encrypt_symmetric(
+            &keys(0),
+            b"secret",
+        )
+        .unwrap()
+        .to_string();
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::state::State {
+                priv_key: None,
+                org_keys: None,
+                timeout: crate::timeout::Timeout::new().0,
+                timeout_duration: std::time::Duration::ZERO,
+                sync_timeout: crate::timeout::Timeout::new().0,
+                sync_timeout_duration: std::time::Duration::ZERO,
+                notifications_handler: crate::notifications::Handler::new().0,
+                master_password_reprompt: [
+                    sha2::Sha256::digest(&secret).into()
+                ]
+                .into(),
+                master_password_reprompt_initialized: true,
+                last_environment: rbw::protocol::Environment::default(),
+                #[cfg(feature = "clipboard")]
+                clipboard_timeout: std::time::Duration::ZERO,
+                #[cfg(feature = "clipboard")]
+                clipboard_clear: std::collections::HashMap::new(),
+            },
+        ));
+        let environment = rbw::protocol::Environment::default();
+        let mut last_entry_key = None;
+
+        // both wait for the lock, the request in front of the unlock
+        let held = state.lock().await;
+        let (decrypted, unlocked, ()) = tokio::join!(
+            decrypt_cipher(
+                state.clone(),
+                &environment,
+                &secret,
+                None,
+                None,
+                &mut last_entry_key,
+            ),
+            unlock_success(
+                state.clone(),
+                keys(0),
+                std::collections::HashMap::new(),
+                &[],
+            ),
+            async { drop(held) },
+        );
+
+        unlocked.unwrap();
+        assert_eq!(
+            decrypted.unwrap_err().to_string(),
+            "failed to find decryption keys in in-memory state"
+        );
+    }
+
     #[test]
     fn test_decrypt_entry_key() {
-        let keys = |byte| {
-            let mut bytes = rbw::locked::Vec::new();
-            bytes.extend(std::iter::repeat_n(byte, 64));
-            rbw::locked::Keys::new(bytes)
-        };
         let account = keys(0);
         let [a, b] = [1, 2].map(|byte| {
             rbw::cipherstring::CipherString::encrypt_symmetric(

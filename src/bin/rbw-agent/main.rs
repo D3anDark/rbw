@@ -29,7 +29,8 @@ async fn tokio_main(
     if sync_timeout_duration > std::time::Duration::ZERO {
         sync_timeout.set(sync_timeout_duration);
     }
-    let notifications_handler = crate::notifications::Handler::new();
+    let (notifications_handler, message_r) =
+        crate::notifications::Handler::new();
     let state =
         std::sync::Arc::new(tokio::sync::Mutex::new(crate::state::State {
             priv_key: None,
@@ -43,17 +44,11 @@ async fn tokio_main(
             master_password_reprompt_initialized: false,
             last_environment: rbw::protocol::Environment::default(),
             #[cfg(feature = "clipboard")]
-            clipboard: arboard::Clipboard::new()
-                .inspect_err(|e| {
-                    log::warn!("couldn't create clipboard context: {e}");
-                })
-                .ok(),
-            #[cfg(feature = "clipboard")]
             clipboard_timeout: std::time::Duration::from_secs(
                 config.clipboard_timeout,
             ),
             #[cfg(feature = "clipboard")]
-            clipboard_clear: None,
+            clipboard_clear: std::collections::HashMap::new(),
         }));
 
     // lock_timeout = 0 and a key in the system keyring: start unlocked
@@ -66,8 +61,12 @@ async fn tokio_main(
         }
     });
 
-    let agent =
-        crate::agent::Agent::new(timer_r, sync_timer_r, state.clone());
+    let agent = crate::agent::Agent::new(
+        timer_r,
+        sync_timer_r,
+        message_r,
+        state.clone(),
+    );
 
     let ssh_agent = crate::ssh_agent::SshAgent::new(state.clone());
 

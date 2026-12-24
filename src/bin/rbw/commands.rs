@@ -2636,10 +2636,9 @@ fn generate_totp(secret: &str) -> anyhow::Result<String> {
 }
 
 fn display_field(name: &str, field: Option<&str>, clipboard: bool) -> bool {
-    field.map_or_else(
-        || false,
-        |field| val_display_or_store(clipboard, &format!("{name}: {field}")),
-    )
+    field.is_some_and(|field| {
+        val_display_or_store(clipboard, &format!("{name}: {field}"))
+    })
 }
 
 #[cfg(test)]

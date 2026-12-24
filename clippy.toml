@@ -1,0 +1,3 @@
+[[await-holding-invalid-types]]
+path = "tokio::sync::MutexGuard"
+reason = "every request needs the agent's state, so waiting for anything with it locked stops the whole agent"

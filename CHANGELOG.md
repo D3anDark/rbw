@@ -24,6 +24,21 @@
 * `rbw tui` opened an older entry with the same name after you saved a new one.
 * The agent freed the memory of a secret before unlocking it, so it could
   unlock memory that already held another secret.
+* On Linux, dropping one secret unlocked every other secret on the same memory
+  page, so the agent's keys could be written to swap. Each secret now has its
+  own page.
+* The agent stopped answering every command while it waited for something
+  else: the master password prompt of an entry that asks for it again, a
+  notifications server that never answers, on Wayland an app that hangs while
+  it owns the clipboard, on X11 a display that hangs when the agent starts, or
+  a client that does not read its answer. Now only the command concerned
+  waits, and `rbw lock` and `lock_timeout` lock at once, also during a prompt.
+* The agent did not lock itself again when you interrupted a command and
+  answered its prompt only after `lock_timeout` had passed.
+* `rbw sync` failed with "sync timed out" after saving the vault when the
+  notifications server did not answer.
+* `rbw stop-agent` waited forever for an agent that hangs. It now kills the
+  agent after 5 seconds.
 
 ## [1.16.0] - 2026-12-12
 

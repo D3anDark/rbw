@@ -11,38 +11,34 @@ pub enum Message {
 // suspend or a network change, even when TCP has not noticed yet
 const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 const DEAD_AFTER: std::time::Duration = std::time::Duration::from_secs(45);
+// less than WATCH_INTERVAL, whose check takes a connecting socket for a live one
+const CONNECT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
 // a SignalR ping message, [6], in the messagepack protocol with its length
 const PING: &[u8] = &[0x02, 0x91, 0x06];
 
-type Channels = std::sync::Arc<
-    tokio::sync::RwLock<Vec<tokio::sync::mpsc::UnboundedSender<Message>>>,
->;
-
 pub struct Handler {
     task: Option<tokio::task::JoinHandle<()>>,
-    sending_channels: Channels,
+    message_w: tokio::sync::mpsc::UnboundedSender<Message>,
 }
 
 impl Handler {
-    pub fn new() -> Self {
-        Self {
-            task: None,
-            sending_channels: std::sync::Arc::new(tokio::sync::RwLock::new(
-                Vec::new(),
-            )),
-        }
+    pub fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Message>) {
+        let (message_w, message_r) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Self {
+                task: None,
+                message_w,
+            },
+            message_r,
+        )
     }
 
-    pub async fn connect(
-        &mut self,
-        url: String,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    // connects in the background, because the server may never answer
+    pub fn connect(&mut self, url: &str) -> Result<(), url::ParseError> {
         self.disconnect();
-        let url = url::Url::parse(url.as_str())?;
-        let (ws_stream, _response) =
-            tokio_tungstenite::connect_async(url.as_str()).await?;
-        self.task =
-            Some(tokio::spawn(run(ws_stream, self.sending_channels.clone())));
+        let url = url::Url::parse(url)?;
+        self.task = Some(tokio::spawn(run(url, self.message_w.clone())));
         Ok(())
     }
 
@@ -56,24 +52,30 @@ impl Handler {
             task.abort();
         }
     }
-
-    pub async fn get_channel(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<Message> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        self.sending_channels.write().await.push(tx);
-        rx
-    }
 }
 
 async fn run(
-    ws_stream: tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-    sending_channels: Channels,
+    url: url::Url,
+    message_w: tokio::sync::mpsc::UnboundedSender<Message>,
 ) {
     use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+    let connecting = tokio_tungstenite::connect_async(url);
+    let ws_stream =
+        match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+            Ok(Ok((ws_stream, _response))) => ws_stream,
+            Ok(Err(e)) => {
+                eprintln!("failed to subscribe to notifications: {e}");
+                return;
+            }
+            Err(_) => {
+                eprintln!(
+                    "failed to subscribe to notifications: no answer in {}s",
+                    CONNECT_TIMEOUT.as_secs()
+                );
+                return;
+            }
+        };
     let (mut write, mut read) = ws_stream.split();
     if let Err(e) = write
         .send(WsMessage::Text(
@@ -93,10 +95,8 @@ async fn run(
                 Some(Ok(message)) => {
                     last_seen = tokio::time::Instant::now();
                     if let Some(message) = parse_message(message) {
-                        for channel in sending_channels.read().await.iter() {
-                            // a closed receiver only means nobody listens
-                            let _ = channel.send(message);
-                        }
+                        // a closed receiver only means nobody listens
+                        let _ = message_w.send(message);
                     }
                 }
                 Some(Err(e)) => {
